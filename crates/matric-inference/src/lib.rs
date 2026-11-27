@@ -82,8 +82,8 @@ pub use capabilities::{
     known_model_capabilities, Capability, CapabilityRating, ModelCapabilities, QualityTier,
 };
 pub use chat_context::{
-    ContextWindowConfig, ContextWindowSource, ProviderModelEntry, ResolvedContextWindow,
-    DEFAULT_CHAT_CONTEXT_WINDOW,
+    ContextWindowConfig, ContextWindowSource, ProviderContextReport, ProviderModelEntry,
+    ResolvedContextWindow, DEFAULT_CHAT_CONTEXT_WINDOW,
 };
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 pub use destination_policy::{

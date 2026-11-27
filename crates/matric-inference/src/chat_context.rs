@@ -9,11 +9,21 @@
 //! strict precedence order:
 //!
 //! 1. explicit operator override ([`ENV_CHAT_CONTEXT_WINDOWS`]);
-//! 2. provider-reported metadata from the OpenAI-compatible `GET {base}/models`
-//!    response ([`parse_openai_models`]);
+//! 2. provider-reported **runtime** context from the OpenAI-compatible
+//!    `GET {base}/models` response (`context_length`, `context_window`,
+//!    `max_model_len`, `meta.n_ctx`);
 //! 3. the static registry (`ModelProfile::native_context`);
-//! 4. a conservative default ([`DEFAULT_CHAT_CONTEXT_WINDOW`], overridable with
+//! 4. a provider-reported **training** maximum (`meta.n_ctx_train`), used only
+//!    as an *estimate* (see below);
+//! 5. a conservative default ([`DEFAULT_CHAT_CONTEXT_WINDOW`], overridable with
 //!    [`ENV_CHAT_DEFAULT_CONTEXT_WINDOW`]).
+//!
+//! A training maximum is the largest context the weights were trained for, not
+//! the context a server was launched with (`llama-server -c`), which is often
+//! far smaller. It is therefore never reported as confirmed capacity: the
+//! estimate is capped at the configured default window and carries the
+//! distinct source `provider_training_estimate`. Exact budgeting requires a
+//! runtime value from the provider or an operator override.
 //!
 //! Embedding models never receive the generation default; they stay at `0`
 //! unless an explicit source supplies a value.
@@ -38,9 +48,11 @@ pub const ENV_CHAT_DEFAULT_CONTEXT_WINDOW: &str = "MATRIC_CHAT_DEFAULT_CONTEXT_W
 /// provider-reported or registry value.
 ///
 /// 8192 tokens is the smallest window shipped by any model in the static
-/// registry and by common current open-weight chat models, so a client that
-/// budgets against it never overruns a real model. It is deliberately an
-/// under-estimate: a wrong-small value only trims history, a wrong-large one
+/// registry and is typical of small current chat models. It is a heuristic,
+/// not a guarantee: a server launched with a smaller context than this can
+/// still overrun it, so operators who know the real value should set
+/// [`ENV_CHAT_CONTEXT_WINDOWS`]. It is deliberately an under-estimate for
+/// most models: a wrong-small value only trims history, a wrong-large one
 /// causes provider errors.
 pub const DEFAULT_CHAT_CONTEXT_WINDOW: usize = 8192;
 
@@ -87,10 +99,13 @@ impl Default for ModelListLimits {
 pub enum ContextWindowSource {
     /// Explicit operator configuration.
     Config,
-    /// Reported by the provider's model-list response.
+    /// Runtime context reported by the provider's model-list response.
     Provider,
     /// Static model profile registry.
     Registry,
+    /// Estimate derived from a provider-reported training maximum only
+    /// (`meta.n_ctx_train`); the runtime context may be smaller.
+    ProviderTrainingEstimate,
     /// Documented conservative default.
     Default,
     /// No source applied (embedding models only).
@@ -104,6 +119,7 @@ impl ContextWindowSource {
             Self::Config => "config",
             Self::Provider => "provider",
             Self::Registry => "registry",
+            Self::ProviderTrainingEstimate => "provider_training_estimate",
             Self::Default => "default",
             Self::Unknown => "unknown",
         }
@@ -206,7 +222,7 @@ impl ContextWindowConfig {
         &self,
         provider: &str,
         model: &str,
-        provider_reported: Option<usize>,
+        provider_reported: ProviderContextReport,
         registry_native: Option<usize>,
         generation: bool,
     ) -> ResolvedContextWindow {
@@ -217,7 +233,7 @@ impl ContextWindowConfig {
                 source: ContextWindowSource::Config,
             };
         }
-        if let Some(tokens) = positive(provider_reported) {
+        if let Some(tokens) = positive(provider_reported.runtime) {
             return ResolvedContextWindow {
                 tokens,
                 source: ContextWindowSource::Provider,
@@ -230,6 +246,12 @@ impl ContextWindowConfig {
             };
         }
         if generation {
+            if let Some(training) = positive(provider_reported.training) {
+                return ResolvedContextWindow {
+                    tokens: training.min(self.default_window()),
+                    source: ContextWindowSource::ProviderTrainingEstimate,
+                };
+            }
             ResolvedContextWindow {
                 tokens: self.default_window(),
                 source: ContextWindowSource::Default,
@@ -243,20 +265,51 @@ impl ContextWindowConfig {
     }
 }
 
+/// Context information a provider reported for one model.
+///
+/// The two fields are deliberately distinct: `runtime` is the context the
+/// serving process accepts; `training` is only the maximum the weights were
+/// trained for and may exceed what the server was launched with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderContextReport {
+    /// Positive runtime context in tokens, if reported.
+    pub runtime: Option<usize>,
+    /// Positive training-time maximum in tokens, if reported.
+    pub training: Option<usize>,
+}
+
+impl ProviderContextReport {
+    /// A report carrying only a runtime value.
+    pub const fn runtime(tokens: usize) -> Self {
+        Self {
+            runtime: Some(tokens),
+            training: None,
+        }
+    }
+
+    /// A report carrying only a training maximum.
+    pub const fn training(tokens: usize) -> Self {
+        Self {
+            runtime: None,
+            training: Some(tokens),
+        }
+    }
+}
+
 /// One entry of an OpenAI-compatible `/models` response.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ProviderModelEntry {
     /// Model id as the provider names it.
     pub id: String,
-    /// Context window the provider reported, if any.
-    pub context_window: Option<usize>,
+    /// Context the provider reported, if any.
+    pub context: ProviderContextReport,
 }
 
 impl std::fmt::Debug for ProviderModelEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderModelEntry")
             .field("id_len", &self.id.chars().count())
-            .field("context_window", &self.context_window)
+            .field("context", &self.context)
             .finish()
     }
 }
@@ -268,26 +321,30 @@ fn positive_usize(value: &serde_json::Value) -> Option<usize> {
         .and_then(|v| usize::try_from(v).ok())
 }
 
-/// Extract a context window from one `/models` entry.
+/// Extract the reported context from one `/models` entry.
 ///
-/// Field names by server (the first match wins):
+/// Runtime fields (the first positive valid value wins):
 /// - OpenRouter / LiteLLM-style proxies: `context_length`, `context_window`
 /// - vLLM: `max_model_len`
-/// - llama.cpp `llama-server`: `meta.n_ctx_train` (training context, an upper
-///   bound on the runtime `-c` value)
-fn entry_context_window(entry: &serde_json::Value) -> Option<usize> {
+/// - llama.cpp `llama-server`: `meta.n_ctx` where exposed
+///
+/// Training field: llama.cpp `meta.n_ctx_train`, an upper bound on the runtime
+/// `-c` value and not a capacity claim.
+fn entry_context(entry: &serde_json::Value) -> ProviderContextReport {
+    let mut report = ProviderContextReport::default();
     for key in ["context_length", "context_window", "max_model_len"] {
         if let Some(tokens) = entry.get(key).and_then(positive_usize) {
-            return Some(tokens);
+            report.runtime = Some(tokens);
+            break;
         }
     }
-    let meta = entry.get("meta")?;
-    for key in ["n_ctx", "n_ctx_train"] {
-        if let Some(tokens) = meta.get(key).and_then(positive_usize) {
-            return Some(tokens);
+    if let Some(meta) = entry.get("meta") {
+        if report.runtime.is_none() {
+            report.runtime = meta.get("n_ctx").and_then(positive_usize);
         }
+        report.training = meta.get("n_ctx_train").and_then(positive_usize);
     }
-    None
+    report
 }
 
 /// Parse an OpenAI-compatible `GET /models` body (`{"data":[{"id":...}]}`)
@@ -314,7 +371,7 @@ pub fn parse_openai_models_bounded(
             return None;
         }
         out.push(ProviderModelEntry {
-            context_window: entry_context_window(item),
+            context: entry_context(item),
             id: id.to_string(),
         });
     }
@@ -484,17 +541,41 @@ mod tests {
     #[test]
     fn resolve_precedence_config_provider_registry_default() {
         let cfg = ContextWindowConfig::parse(Some("m=111"), None);
-        let r = cfg.resolve("llamacpp", "m", Some(222), Some(333), true);
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::runtime(222),
+            Some(333),
+            true,
+        );
         assert_eq!((r.tokens, r.source), (111, ContextWindowSource::Config));
 
         let cfg = ContextWindowConfig::default();
-        let r = cfg.resolve("llamacpp", "m", Some(222), Some(333), true);
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::runtime(222),
+            Some(333),
+            true,
+        );
         assert_eq!((r.tokens, r.source), (222, ContextWindowSource::Provider));
 
-        let r = cfg.resolve("llamacpp", "m", None, Some(333), true);
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::default(),
+            Some(333),
+            true,
+        );
         assert_eq!((r.tokens, r.source), (333, ContextWindowSource::Registry));
 
-        let r = cfg.resolve("llamacpp", "m", Some(0), Some(0), true);
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::runtime(0),
+            Some(0),
+            true,
+        );
         assert_eq!(
             (r.tokens, r.source),
             (DEFAULT_CHAT_CONTEXT_WINDOW, ContextWindowSource::Default)
@@ -504,8 +585,9 @@ mod tests {
     #[test]
     fn resolve_never_zero_for_generation_but_zero_for_embedding() {
         let cfg = ContextWindowConfig::default();
-        assert!(cfg.resolve("p", "m", None, None, true).tokens > 0);
-        let r = cfg.resolve("p", "m", None, None, false);
+        let none = ProviderContextReport::default();
+        assert!(cfg.resolve("p", "m", none, None, true).tokens > 0);
+        let r = cfg.resolve("p", "m", none, None, false);
         assert_eq!((r.tokens, r.source), (0, ContextWindowSource::Unknown));
     }
 
@@ -515,24 +597,127 @@ mod tests {
             {"id": "or", "context_length": 200000},
             {"id": "vllm", "max_model_len": 32768},
             {"id": "llama", "meta": {"n_ctx_train": 131072, "n_vocab": 1}},
+            {"id": "llama-rt", "meta": {"n_ctx": 4096, "n_ctx_train": 131072}},
             {"id": "proxy", "context_window": 400000},
             {"id": "bare"},
-            {"id": "neg", "context_length": 0},
+            {"id": "zero", "context_length": 0},
+            {"id": "neg", "context_length": -5},
+            {"id": "frac", "context_length": 1024.5},
+            {"id": "str", "context_length": "4096"},
+            {"id": "overflow", "context_length":
+                serde_json::from_str::<serde_json::Value>("18446744073709551616").unwrap()},
+            {"id": "fallthrough", "context_length": -1, "max_model_len": 2048},
             {"no_id": true}
         ]});
         let got = parse_openai_models(&body);
-        let map: HashMap<_, _> = got
-            .iter()
-            .map(|e| (e.id.as_str(), e.context_window))
-            .collect();
-        assert_eq!(map["or"], Some(200000));
-        assert_eq!(map["vllm"], Some(32768));
-        assert_eq!(map["llama"], Some(131072));
-        assert_eq!(map["proxy"], Some(400000));
-        assert_eq!(map["bare"], None);
-        assert_eq!(map["neg"], None);
-        assert_eq!(got.len(), 6);
+        let map: HashMap<_, _> = got.iter().map(|e| (e.id.as_str(), e.context)).collect();
+        assert_eq!(map["or"], ProviderContextReport::runtime(200000));
+        assert_eq!(map["vllm"], ProviderContextReport::runtime(32768));
+        // llama.cpp exposing only the training maximum is NOT a runtime value.
+        assert_eq!(map["llama"], ProviderContextReport::training(131072));
+        // Runtime n_ctx is kept distinct from n_ctx_train.
+        assert_eq!(
+            map["llama-rt"],
+            ProviderContextReport {
+                runtime: Some(4096),
+                training: Some(131072)
+            }
+        );
+        assert_eq!(map["proxy"], ProviderContextReport::runtime(400000));
+        for none in ["bare", "zero", "neg", "frac", "str", "overflow"] {
+            assert_eq!(map[none], ProviderContextReport::default(), "{none}");
+        }
+        assert_eq!(map["fallthrough"], ProviderContextReport::runtime(2048));
+        assert_eq!(got.len(), 12);
         assert!(parse_openai_models(&json!({"nope": 1})).is_empty());
+    }
+
+    #[test]
+    fn runtime_context_below_training_max_wins_over_training() {
+        // n_ctx (4096) < n_ctx_train (131072): the server's actual window is
+        // what clients must budget against.
+        let cfg = ContextWindowConfig::default();
+        let report = ProviderContextReport {
+            runtime: Some(4096),
+            training: Some(131072),
+        };
+        let r = cfg.resolve("llamacpp", "m", report, None, true);
+        assert_eq!((r.tokens, r.source), (4096, ContextWindowSource::Provider));
+    }
+
+    #[test]
+    fn training_only_metadata_is_a_capped_estimate_with_distinct_source() {
+        let cfg = ContextWindowConfig::default();
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(131072),
+            None,
+            true,
+        );
+        assert_eq!(r.source, ContextWindowSource::ProviderTrainingEstimate);
+        assert_eq!(r.source.as_str(), "provider_training_estimate");
+        assert_eq!(
+            r.tokens, DEFAULT_CHAT_CONTEXT_WINDOW,
+            "never exceeds the estimate cap"
+        );
+
+        // A small training maximum is still an upper bound, so it can lower it.
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(2048),
+            None,
+            true,
+        );
+        assert_eq!(
+            (r.tokens, r.source),
+            (2048, ContextWindowSource::ProviderTrainingEstimate)
+        );
+
+        // The operator-raised default raises the cap, up to the training max.
+        let cfg = ContextWindowConfig::parse(None, Some("65536"));
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(131072),
+            None,
+            true,
+        );
+        assert_eq!(
+            (r.tokens, r.source),
+            (65536, ContextWindowSource::ProviderTrainingEstimate)
+        );
+
+        // An explicit override and a registry value both outrank the estimate.
+        let cfg = ContextWindowConfig::parse(Some("m=32000"), None);
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(131072),
+            None,
+            true,
+        );
+        assert_eq!((r.tokens, r.source), (32000, ContextWindowSource::Config));
+        let cfg = ContextWindowConfig::default();
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(131072),
+            Some(16384),
+            true,
+        );
+        assert_eq!((r.tokens, r.source), (16384, ContextWindowSource::Registry));
+
+        // Embedding models never receive an estimate.
+        let r = cfg.resolve(
+            "llamacpp",
+            "m",
+            ProviderContextReport::training(131072),
+            None,
+            false,
+        );
+        assert_eq!((r.tokens, r.source), (0, ContextWindowSource::Unknown));
     }
 
     #[test]
@@ -561,7 +746,7 @@ mod tests {
             .await
             .expect("models");
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].context_window, Some(272000));
+        assert_eq!(got[0].context, ProviderContextReport::runtime(272000));
     }
 
     #[tokio::test]
@@ -714,7 +899,7 @@ mod tests {
         .await
         .expect("within limits");
         assert_eq!(got.len(), 2);
-        assert_eq!(got[0].context_window, Some(5000));
+        assert_eq!(got[0].context, ProviderContextReport::runtime(5000));
     }
 
     #[test]

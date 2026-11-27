@@ -27,6 +27,7 @@ use matric_core::GenerationBackend;
 use crate::{ApiError, AppState};
 use matric_inference::chat_context::{
     fetch_openai_compatible_models, is_likely_embedding_name, ContextWindowConfig,
+    ProviderContextReport,
 };
 use matric_inference::discovery::ModelDiscovery;
 use matric_inference::profiles::ModelRegistry;
@@ -195,11 +196,18 @@ pub struct ChatModelInfo {
     pub kind: ChatModelKind,
     /// Context window in tokens. Always greater than 0 for `kind: "chat"`;
     /// 0 only for embedding models with no known window. Resolved in order:
-    /// operator config, provider-reported metadata, static registry, default.
+    /// operator config, provider-reported runtime context, static registry,
+    /// provider-reported training maximum (an estimate), default. Only
+    /// `config` and `provider` are confirmed runtime values; see
+    /// `context_window_source`.
     pub context_window: usize,
-    /// Where `context_window` came from: `config`, `provider`, `registry`,
-    /// `default` (conservative fallback, see `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`)
-    /// or `unknown`.
+    /// Where `context_window` came from: `config` (operator override),
+    /// `provider` (runtime context reported by the provider), `registry`
+    /// (static profile), `provider_training_estimate` (derived from a
+    /// training-only maximum such as llama.cpp `n_ctx_train`; the runtime
+    /// context may be smaller, set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact
+    /// budgeting), `default` (heuristic fallback, see
+    /// `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`) or `unknown`.
     pub context_window_source: String,
     /// Estimated available context after system prompt overhead (tokens).
     pub estimated_available_context: usize,
@@ -379,7 +387,7 @@ pub async fn chat_handler(
         model_name,
         &registry,
         &ContextWindowConfig::from_env(),
-        None,
+        ProviderContextReport::default(),
     );
 
     // 6. Build conversation messages
@@ -505,8 +513,9 @@ async fn validate_chat_model(
 /// Build ChatModelInfo for `model_name` served by `provider_id`.
 ///
 /// The context window follows `ContextWindowConfig::resolve` precedence:
-/// operator override, `provider_reported`, static registry, then the
-/// conservative default for chat models (never 0 for `kind: chat`).
+/// operator override, provider-reported runtime context, static registry, a
+/// provider-reported training maximum (an estimate), then the default for chat
+/// models (never 0 for `kind: chat`).
 /// `slug` is the identifier clients send back as the chat `model`.
 fn build_model_info(
     provider_id: &str,
@@ -514,7 +523,7 @@ fn build_model_info(
     model_name: &str,
     registry: &ModelRegistry,
     config: &ContextWindowConfig,
-    provider_reported: Option<usize>,
+    provider_reported: ProviderContextReport,
 ) -> ChatModelInfo {
     let kind = if is_likely_embedding_name(model_name) {
         ChatModelKind::Embedding
@@ -1286,7 +1295,14 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
             .filter(|m| !m.is_likely_embedding())
         {
             let slug = model_slug("ollama", &default_provider, &m.name);
-            let mut info = build_model_info("ollama", &slug, &m.name, &registry, &config, None);
+            let mut info = build_model_info(
+                "ollama",
+                &slug,
+                &m.name,
+                &registry,
+                &config,
+                ProviderContextReport::default(),
+            );
             // For models not in the profile registry, fill in what we can from Ollama discovery
             if info.parameter_size.is_none() {
                 info.parameter_size = m.parameter_size.clone();
@@ -1344,7 +1360,8 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
         let reported = listing
             .as_ref()
             .and_then(|l| l.iter().find(|e| &e.id == model))
-            .and_then(|e| e.context_window);
+            .map(|e| e.context)
+            .unwrap_or_default();
         let slug = model_slug(&provider.id, &default_provider, model);
         if models.iter().any(|m| m.model == slug) {
             continue;
@@ -1406,7 +1423,7 @@ mod tests {
             "qwen3:8b",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         assert_eq!(info.model, "qwen3:8b");
         assert!(info.context_window > 0);
@@ -1428,7 +1445,7 @@ mod tests {
             "gpt-6.1-sol",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         assert_eq!(info.model, "llamacpp:gpt-6.1-sol");
         assert_eq!(info.kind, ChatModelKind::Chat);
@@ -1452,10 +1469,46 @@ mod tests {
             "proxy-model",
             &registry,
             &ContextWindowConfig::default(),
-            Some(272_000),
+            ProviderContextReport::runtime(272_000),
         );
         assert_eq!(info.kind, ChatModelKind::Chat);
         assert_eq!(info.context_window, 272_000);
+        assert_eq!(info.context_window_source, "provider");
+    }
+
+    #[test]
+    fn test_build_model_info_training_only_metadata_is_an_estimate() {
+        // F5: llama.cpp exposing only meta.n_ctx_train must not be reported as
+        // the effective runtime window.
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "llamacpp",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol",
+            &registry,
+            &ContextWindowConfig::default(),
+            ProviderContextReport::training(131_072),
+        );
+        assert_eq!(info.context_window_source, "provider_training_estimate");
+        assert_eq!(info.context_window, 8192);
+        assert!(info.context_window < 131_072);
+    }
+
+    #[test]
+    fn test_build_model_info_runtime_n_ctx_below_training_max_wins() {
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "llamacpp",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol",
+            &registry,
+            &ContextWindowConfig::default(),
+            ProviderContextReport {
+                runtime: Some(4096),
+                training: Some(131_072),
+            },
+        );
+        assert_eq!(info.context_window, 4096);
         assert_eq!(info.context_window_source, "provider");
     }
 
@@ -1470,12 +1523,19 @@ mod tests {
             "gpt-6.1-sol",
             &registry,
             &config,
-            Some(272_000),
+            ProviderContextReport::runtime(272_000),
         );
         assert_eq!(info.context_window, 400_000);
         assert_eq!(info.context_window_source, "config");
 
-        let info = build_model_info("ollama", "qwen3:8b", "qwen3:8b", &registry, &config, None);
+        let info = build_model_info(
+            "ollama",
+            "qwen3:8b",
+            "qwen3:8b",
+            &registry,
+            &config,
+            ProviderContextReport::default(),
+        );
         assert_eq!(info.context_window, 12_345);
         assert_eq!(info.context_window_source, "config");
     }
@@ -1489,7 +1549,7 @@ mod tests {
             "qwen3:8b",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         assert_eq!(info.context_window_source, "registry");
     }
@@ -1503,7 +1563,7 @@ mod tests {
             "my-embed-model",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         assert_eq!(info.kind, ChatModelKind::Embedding);
         assert_eq!(info.context_window, 0);
@@ -1521,7 +1581,7 @@ mod tests {
             "gpt-6.1-sol",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["kind"], "chat");
@@ -1682,7 +1742,7 @@ mod tests {
             "deepseek-r1:14b",
             &registry,
             &ContextWindowConfig::default(),
-            None,
+            ProviderContextReport::default(),
         );
         assert!(info.supports_thinking);
         assert_ne!(info.thinking_type, "none");
