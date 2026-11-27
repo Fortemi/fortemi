@@ -462,7 +462,7 @@ mod tests {
                 script
                     .get(n)
                     .cloned()
-                    .unwrap_or_else(|| script.last().cloned().flatten().into())
+                    .unwrap_or_else(|| script.last().cloned().flatten())
             })
         })
     }
