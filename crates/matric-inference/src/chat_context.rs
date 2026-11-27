@@ -47,6 +47,40 @@ pub const DEFAULT_CHAT_CONTEXT_WINDOW: usize = 8192;
 /// Timeout for the provider `/models` metadata call.
 pub const PROVIDER_MODELS_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Upper bound on the decoded `/models` response body (bytes).
+pub const MAX_MODELS_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Upper bound on the number of entries in a `/models` response.
+pub const MAX_MODELS_ENTRIES: usize = 4096;
+
+/// Upper bound on the length (bytes) of one model id in a `/models` response.
+pub const MAX_MODEL_ID_BYTES: usize = 512;
+
+/// Resource limits applied to one provider `/models` response.
+///
+/// The request deadline bounds I/O time only; these bound memory and parse
+/// work. A violation is a metadata failure and callers fall back to the
+/// resolver tiers below the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelListLimits {
+    /// Maximum decoded body size in bytes, enforced while streaming.
+    pub max_body_bytes: usize,
+    /// Maximum number of entries in `data`.
+    pub max_entries: usize,
+    /// Maximum byte length of one entry id.
+    pub max_id_bytes: usize,
+}
+
+impl Default for ModelListLimits {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: MAX_MODELS_BODY_BYTES,
+            max_entries: MAX_MODELS_ENTRIES,
+            max_id_bytes: MAX_MODEL_ID_BYTES,
+        }
+    }
+}
+
 /// Where a resolved context window came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -256,43 +290,85 @@ fn entry_context_window(entry: &serde_json::Value) -> Option<usize> {
     None
 }
 
-/// Parse an OpenAI-compatible `GET /models` body (`{"data":[{"id":...}]}`).
+/// Parse an OpenAI-compatible `GET /models` body (`{"data":[{"id":...}]}`)
+/// under `limits`.
+///
+/// Returns `None` when the entry count or an id length exceeds the limits;
+/// a missing or non-array `data` yields an empty list.
+pub fn parse_openai_models_bounded(
+    body: &serde_json::Value,
+    limits: &ModelListLimits,
+) -> Option<Vec<ProviderModelEntry>> {
+    let Some(items) = body.get("data").and_then(|d| d.as_array()) else {
+        return Some(Vec::new());
+    };
+    if items.len() > limits.max_entries {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if id.len() > limits.max_id_bytes {
+            return None;
+        }
+        out.push(ProviderModelEntry {
+            context_window: entry_context_window(item),
+            id: id.to_string(),
+        });
+    }
+    Some(out)
+}
+
+/// Parse an OpenAI-compatible `GET /models` body with the default limits.
+/// A limit violation yields an empty list.
 pub fn parse_openai_models(body: &serde_json::Value) -> Vec<ProviderModelEntry> {
-    body.get("data")
-        .and_then(|d| d.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| {
-                    let id = item.get("id")?.as_str()?.to_string();
-                    Some(ProviderModelEntry {
-                        context_window: entry_context_window(item),
-                        id,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    parse_openai_models_bounded(body, &ModelListLimits::default()).unwrap_or_default()
+}
+
+/// Call `GET {base_url}/models` on an OpenAI-compatible provider with the
+/// default [`ModelListLimits`].
+///
+/// See [`fetch_openai_compatible_models_with_limits`].
+pub async fn fetch_openai_compatible_models(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<Vec<ProviderModelEntry>> {
+    fetch_openai_compatible_models_with_limits(
+        client,
+        base_url,
+        api_key,
+        &ModelListLimits::default(),
+    )
+    .await
 }
 
 /// Call `GET {base_url}/models` on an OpenAI-compatible provider.
 ///
 /// `base_url` is the provider base URL exactly as registered (the same value
 /// the generation backend prefixes onto `/chat/completions` and `/models`).
-/// Returns `None` on any transport, status or parse failure; metadata is
-/// best-effort and must never fail the caller. The API key is only sent as a
-/// bearer header and never logged.
-pub async fn fetch_openai_compatible_models(
+/// The caller supplies the HTTP client; production callers pass a client built
+/// from an [`crate::destination_policy::ApprovedDestination`].
+///
+/// Returns `None` on any transport, status, size or parse failure; metadata is
+/// best-effort and must never fail the caller. An oversized `Content-Length`
+/// is rejected before the body is read, and the byte cap is enforced while
+/// streaming so a missing or false length header cannot defeat it. The API key
+/// is only sent as a bearer header and never logged.
+pub async fn fetch_openai_compatible_models_with_limits(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
+    limits: &ModelListLimits,
 ) -> Option<Vec<ProviderModelEntry>> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let mut req = client.get(&url).timeout(PROVIDER_MODELS_TIMEOUT);
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = match req.send().await {
+    let mut resp = match req.send().await {
         Ok(resp) => resp,
         Err(e) => {
             warn!(
@@ -309,13 +385,42 @@ pub async fn fetch_openai_compatible_models(
         );
         return None;
     }
-    match resp.json::<serde_json::Value>().await {
-        Ok(body) => Some(parse_openai_models(&body)),
-        Err(_) => {
-            warn!("Provider model-list response was not valid JSON");
-            None
+    if resp
+        .content_length()
+        .is_some_and(|len| len > limits.max_body_bytes as u64)
+    {
+        warn!("Provider model-list response exceeds the size limit");
+        return None;
+    }
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > limits.max_body_bytes {
+                    warn!("Provider model-list response exceeded the size limit while streaming");
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => {
+                warn!("Provider model-list response body could not be read");
+                return None;
+            }
         }
     }
+    let value = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(value) => value,
+        Err(_) => {
+            warn!("Provider model-list response was not valid JSON");
+            return None;
+        }
+    };
+    let parsed = parse_openai_models_bounded(&value, limits);
+    if parsed.is_none() {
+        warn!("Provider model-list response exceeded the entry limits");
+    }
+    parsed
 }
 
 /// Whether a model name indicates an embedding-only model.
@@ -471,5 +576,159 @@ mod tests {
         assert!(fetch_openai_compatible_models(&client, &server.uri(), None)
             .await
             .is_none());
+    }
+
+    // ---- F3: bounded /models responses -------------------------------------
+
+    /// Serve one raw HTTP response (bytes written verbatim), then close.
+    async fn raw_server(response: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf).await;
+            // Ignore write errors: the client may hang up after the cap trips.
+            let _ = stream.write_all(&response).await;
+            let _ = stream.shutdown().await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn chunked(body: &[u8], chunk: usize) -> Vec<u8> {
+        let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for part in body.chunks(chunk) {
+            out.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            out.extend_from_slice(part);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    fn small_limits() -> ModelListLimits {
+        ModelListLimits {
+            max_body_bytes: 1024,
+            max_entries: 4,
+            max_id_bytes: 16,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_oversized_chunked_body_without_content_length() {
+        let mut body = br#"{"data":[{"id":"m","pad":""#.to_vec();
+        body.extend(std::iter::repeat_n(b'a', 4096));
+        body.extend_from_slice(br#""}]}"#);
+        let base = raw_server(chunked(&body, 256)).await;
+        let got = fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await;
+        assert!(got.is_none(), "oversized chunked body must fall back");
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_oversized_content_length_early() {
+        // Advertise a huge length but send nothing: only the header check can
+        // reject this without waiting on (or buffering) the body.
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n{"
+                .to_vec();
+        let base = raw_server(response).await;
+        let started = std::time::Instant::now();
+        let got = fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await;
+        assert!(got.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn fetch_enforces_cap_when_content_length_understates_body() {
+        let mut body = br#"{"data":[{"id":"m","pad":""#.to_vec();
+        body.extend(std::iter::repeat_n(b'a', 4096));
+        body.extend_from_slice(br#""}]}"#);
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_vec();
+        response.extend_from_slice(&body);
+        let base = raw_server(response).await;
+        // hyper bounds the body by the declared length, so the declared 10
+        // bytes are not valid JSON: still a metadata failure, never a panic
+        // or an unbounded read.
+        let got = fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await;
+        assert!(got.is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_rejects_too_many_entries_and_long_ids() {
+        let many: Vec<_> = (0..5).map(|i| json!({"id": format!("m{i}")})).collect();
+        let body = serde_json::to_vec(&json!({"data": many})).unwrap();
+        let base = raw_server(chunked(&body, 64)).await;
+        assert!(fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await
+        .is_none());
+
+        let long = serde_json::to_vec(&json!({"data": [{"id": "x".repeat(17)}]})).unwrap();
+        let base = raw_server(chunked(&long, 64)).await;
+        assert!(fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn fetch_accepts_body_within_limits_when_chunked() {
+        let body = serde_json::to_vec(&json!({"data": [
+            {"id": "a", "context_length": 5000}, {"id": "b"}
+        ]}))
+        .unwrap();
+        let base = raw_server(chunked(&body, 7)).await;
+        let got = fetch_openai_compatible_models_with_limits(
+            &reqwest::Client::new(),
+            &base,
+            None,
+            &small_limits(),
+        )
+        .await
+        .expect("within limits");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].context_window, Some(5000));
+    }
+
+    #[test]
+    fn bounded_parse_limits_apply_to_values() {
+        let limits = small_limits();
+        let ok = json!({"data": [{"id": "ok"}]});
+        assert_eq!(parse_openai_models_bounded(&ok, &limits).unwrap().len(), 1);
+        let long = json!({"data": [{"id": "y".repeat(17)}]});
+        assert!(parse_openai_models_bounded(&long, &limits).is_none());
+        let wide = json!({"data": [{"id":"1"},{"id":"2"},{"id":"3"},{"id":"4"},{"id":"5"}]});
+        assert!(parse_openai_models_bounded(&wide, &limits).is_none());
+        assert_eq!(
+            parse_openai_models_bounded(&json!({"nope": 1}), &limits),
+            Some(Vec::new())
+        );
     }
 }
