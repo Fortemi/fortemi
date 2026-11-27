@@ -482,13 +482,49 @@ pub async fn fetch_openai_compatible_models_with_limits(
 
 /// Whether a model name indicates an embedding-only model.
 ///
+/// This is a *fallback heuristic* for models with no explicit capability or
+/// configuration role (see [`ModelRole`]). The match is case-insensitive and
+/// token-based: the name is split on anything that is not alphanumeric, and a
+/// token matches when it contains `embed` or starts with `nomic`, `mxbai` or
+/// `bge`. Substrings inside a larger word (`cabbage`) do not match.
+///
 /// Single source of truth shared by `DiscoveredModel::is_likely_embedding` and
 /// the chat model listing, so the `kind` field and the list filter agree.
 pub fn is_likely_embedding_name(name: &str) -> bool {
-    name.contains("embed")
-        || name.contains("nomic")
-        || name.contains("mxbai")
-        || name.contains("bge")
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            token.contains("embed")
+                || token.starts_with("nomic")
+                || token.starts_with("mxbai")
+                || token.starts_with("bge")
+        })
+}
+
+/// Explicit knowledge about what a model is for.
+///
+/// Names are a weak signal: `team-embed-assistant` can be a chat model and a
+/// model called `my-model` can be an embedder. When the operator configured a
+/// model as a provider's *generation* model, or the provider/catalog states a
+/// capability, that is authoritative and the name heuristic is not consulted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelRole {
+    /// Known to be a generation (chat) model: configured as a provider's
+    /// generation model, or a catalog capability says so.
+    Generation,
+    /// Known to be embedding-only (explicit capability).
+    Embedding,
+    /// Nothing explicit; fall back to [`is_likely_embedding_name`].
+    Unspecified,
+}
+
+/// Whether a model is embedding-only, preferring the explicit `role`.
+pub fn is_embedding_only(role: ModelRole, name: &str) -> bool {
+    match role {
+        ModelRole::Generation => false,
+        ModelRole::Embedding => true,
+        ModelRole::Unspecified => is_likely_embedding_name(name),
+    }
 }
 
 #[cfg(test)]
@@ -725,6 +761,42 @@ mod tests {
         assert!(is_likely_embedding_name("nomic-embed-text"));
         assert!(is_likely_embedding_name("text-embedding-3-small"));
         assert!(!is_likely_embedding_name("gpt-6.1-sol"));
+    }
+
+    #[test]
+    fn embedding_name_heuristic_is_case_insensitive() {
+        for name in [
+            "Nomic-Embed-Text",
+            "TEXT-EMBEDDING-3-SMALL",
+            "BAAI/BGE-M3",
+            "MxBai-Embed-Large",
+            "snowflake-arctic-Embed:335m",
+            "textembedding-gecko",
+        ] {
+            assert!(is_likely_embedding_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn embedding_name_heuristic_avoids_in_word_false_positives() {
+        for name in ["cabbage-chat", "gpt-6.1-sol", "qwen3:8b", "claude-sonnet-4"] {
+            assert!(!is_likely_embedding_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn explicit_role_overrides_the_name_heuristic() {
+        // Alias false positive: a configured generation model named like an embedder.
+        assert!(is_likely_embedding_name("team-embed-assistant"));
+        assert!(!is_embedding_only(
+            ModelRole::Generation,
+            "team-embed-assistant"
+        ));
+        // Explicit embedding capability on a neutral name.
+        assert!(is_embedding_only(ModelRole::Embedding, "plain-name"));
+        // No explicit role: heuristic applies.
+        assert!(is_embedding_only(ModelRole::Unspecified, "BGE-small"));
+        assert!(!is_embedding_only(ModelRole::Unspecified, "plain-name"));
     }
 
     #[tokio::test]

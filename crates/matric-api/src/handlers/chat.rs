@@ -26,7 +26,7 @@ use matric_core::GenerationBackend;
 
 use crate::{ApiError, AppState};
 use matric_inference::chat_context::{
-    fetch_openai_compatible_models, is_likely_embedding_name, ContextWindowConfig,
+    fetch_openai_compatible_models, is_embedding_only, ContextWindowConfig, ModelRole,
     ProviderContextReport,
 };
 use matric_inference::discovery::ModelDiscovery;
@@ -388,6 +388,7 @@ pub async fn chat_handler(
         &registry,
         &ContextWindowConfig::from_env(),
         ProviderContextReport::default(),
+        ModelRole::Unspecified,
     );
 
     // 6. Build conversation messages
@@ -524,8 +525,9 @@ fn build_model_info(
     registry: &ModelRegistry,
     config: &ContextWindowConfig,
     provider_reported: ProviderContextReport,
+    role: ModelRole,
 ) -> ChatModelInfo {
-    let kind = if is_likely_embedding_name(model_name) {
+    let kind = if is_embedding_only(role, model_name) {
         ChatModelKind::Embedding
     } else {
         ChatModelKind::Chat
@@ -1302,6 +1304,7 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
                 &registry,
                 &config,
                 ProviderContextReport::default(),
+                m.role(),
             );
             // For models not in the profile registry, fill in what we can from Ollama discovery
             if info.parameter_size.is_none() {
@@ -1366,7 +1369,20 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
         if models.iter().any(|m| m.model == slug) {
             continue;
         }
-        let mut info = build_model_info(&provider.id, &slug, model, &registry, &config, reported);
+        // The model is configured as this provider's generation model, which
+        // is an explicit role: the name heuristic is not consulted.
+        let mut info = build_model_info(
+            &provider.id,
+            &slug,
+            model,
+            &registry,
+            &config,
+            reported,
+            ModelRole::Generation,
+        );
+        if info.kind == ChatModelKind::Embedding {
+            continue;
+        }
         if info.family.is_none() {
             info.family = Some(provider.id.clone());
         }
@@ -1424,6 +1440,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.model, "qwen3:8b");
         assert!(info.context_window > 0);
@@ -1446,6 +1463,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.model, "llamacpp:gpt-6.1-sol");
         assert_eq!(info.kind, ChatModelKind::Chat);
@@ -1470,6 +1488,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::runtime(272_000),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.kind, ChatModelKind::Chat);
         assert_eq!(info.context_window, 272_000);
@@ -1488,6 +1507,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::training(131_072),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.context_window_source, "provider_training_estimate");
         assert_eq!(info.context_window, 8192);
@@ -1507,6 +1527,7 @@ mod tests {
                 runtime: Some(4096),
                 training: Some(131_072),
             },
+            ModelRole::Unspecified,
         );
         assert_eq!(info.context_window, 4096);
         assert_eq!(info.context_window_source, "provider");
@@ -1524,6 +1545,7 @@ mod tests {
             &registry,
             &config,
             ProviderContextReport::runtime(272_000),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.context_window, 400_000);
         assert_eq!(info.context_window_source, "config");
@@ -1535,6 +1557,7 @@ mod tests {
             &registry,
             &config,
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.context_window, 12_345);
         assert_eq!(info.context_window_source, "config");
@@ -1550,6 +1573,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.context_window_source, "registry");
     }
@@ -1564,12 +1588,62 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert_eq!(info.kind, ChatModelKind::Embedding);
         assert_eq!(info.context_window, 0);
         assert_eq!(info.context_window_source, "unknown");
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["kind"], "embedding");
+    }
+
+    #[test]
+    fn test_build_model_info_explicit_generation_role_beats_alias_heuristic() {
+        // F7: a configured generation alias that merely contains "embed" is a
+        // chat model and must get a positive window, not 0.
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "openai",
+            "openai:team-embed-assistant",
+            "team-embed-assistant",
+            &registry,
+            &ContextWindowConfig::default(),
+            ProviderContextReport::default(),
+            ModelRole::Generation,
+        );
+        assert_eq!(info.kind, ChatModelKind::Chat);
+        assert!(info.context_window > 0);
+        assert_eq!(info.context_window_source, "default");
+    }
+
+    #[test]
+    fn test_build_model_info_name_heuristic_is_case_insensitive_fallback() {
+        let registry = ModelRegistry::new();
+        for name in ["My-EMBED-Model", "BGE-M3", "Nomic-Embed-Text"] {
+            let info = build_model_info(
+                "llamacpp",
+                name,
+                name,
+                &registry,
+                &ContextWindowConfig::default(),
+                ProviderContextReport::default(),
+                ModelRole::Unspecified,
+            );
+            assert_eq!(info.kind, ChatModelKind::Embedding, "{name}");
+        }
+        // Embedding with an explicit positive window is still kind=embedding
+        // (and therefore excluded from the chat list).
+        let info = build_model_info(
+            "llamacpp",
+            "my-embed-model",
+            "my-embed-model",
+            &registry,
+            &ContextWindowConfig::parse(Some("my-embed-model=2048"), None),
+            ProviderContextReport::default(),
+            ModelRole::Unspecified,
+        );
+        assert_eq!(info.kind, ChatModelKind::Embedding);
+        assert_eq!(info.context_window, 2048);
     }
 
     #[test]
@@ -1582,6 +1656,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["kind"], "chat");
@@ -1743,6 +1818,7 @@ mod tests {
             &registry,
             &ContextWindowConfig::default(),
             ProviderContextReport::default(),
+            ModelRole::Unspecified,
         );
         assert!(info.supports_thinking);
         assert_ne!(info.thinking_type, "none");

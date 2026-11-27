@@ -66,9 +66,19 @@ impl fmt::Debug for DiscoveredModel {
 }
 
 impl DiscoveredModel {
-    /// Check if this is likely an embedding model.
+    /// Explicit role from known capabilities, if any.
+    pub fn role(&self) -> crate::chat_context::ModelRole {
+        match &self.capabilities {
+            Some(caps) if caps.is_embedding_model => crate::chat_context::ModelRole::Embedding,
+            Some(_) => crate::chat_context::ModelRole::Generation,
+            None => crate::chat_context::ModelRole::Unspecified,
+        }
+    }
+
+    /// Check if this is an embedding-only model: the known capability when
+    /// present, otherwise the case-insensitive name heuristic.
     pub fn is_likely_embedding(&self) -> bool {
-        crate::chat_context::is_likely_embedding_name(&self.name)
+        crate::chat_context::is_embedding_only(self.role(), &self.name)
     }
 
     /// Get model size in human-readable format.
@@ -734,6 +744,34 @@ mod tests {
             capabilities: None,
         };
         assert!(!gen.is_likely_embedding());
+    }
+
+    fn discovered(name: &str, caps: Option<ModelCapabilities>) -> DiscoveredModel {
+        DiscoveredModel {
+            name: name.to_string(),
+            size: 1,
+            family: None,
+            parameter_size: None,
+            quantization: None,
+            has_known_capabilities: caps.is_some(),
+            capabilities: caps,
+        }
+    }
+
+    #[test]
+    fn explicit_capability_beats_the_name_heuristic() {
+        // Generation capability on an embed-looking alias: not embedding-only.
+        let generation = discovered("team-embed-assistant", Some(ModelCapabilities::new("x")));
+        assert!(!generation.is_likely_embedding());
+
+        // Embedding capability on a neutral name: embedding-only.
+        let mut caps = ModelCapabilities::new("x");
+        caps.is_embedding_model = true;
+        assert!(discovered("plain-name", Some(caps)).is_likely_embedding());
+
+        // No capability data: case-insensitive heuristic.
+        assert!(discovered("Nomic-Embed-Text", None).is_likely_embedding());
+        assert!(!discovered("team-chat", None).is_likely_embedding());
     }
 
     #[test]
