@@ -3032,7 +3032,7 @@ Authorization: Bearer <ACCESS_TOKEN>
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `input` | string | Yes | The user's message |
-| `model` | string | No | Ollama model slug override (e.g., `qwen3.5:9b`). Uses server default if omitted. |
+| `model` | string | No | Model slug override: any configured provider's model, bare (default provider) or provider-qualified (`ollama:qwen3.5:9b`, `openai:gpt-4o`, `llamacpp:name`). Send a `model` returned by `GET /api/v1/chat/models` unchanged. An Ollama model must be installed and not embedding-only. Uses server default if omitted. |
 | `context` | object | No | Optional context for the conversation |
 | `context.note_id` | string | No | Note ID for context (future RAG integration) |
 | `context.collection_id` | string | No | Collection ID for context (future RAG integration) |
@@ -3060,8 +3060,10 @@ Each message in `conversation_history`:
   "actions": [],
   "model_info": {
     "model": "qwen3.5:9b",
+    "kind": "chat",
     "context_window": 32768,
-    "estimated_available_context": 32568,
+    "context_window_source": "registry",
+    "estimated_available_context": 32268,
     "max_output_tokens": 8192,
     "supports_thinking": true,
     "thinking_type": "explicit_tags",
@@ -3076,8 +3078,10 @@ Each message in `conversation_history`:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `model` | string | Model slug used for generation |
-| `context_window` | integer | Total context window in tokens |
+| `model` | string | Canonical model slug (bare for the default provider, provider-qualified otherwise); identical to the matching `GET /api/v1/chat/models` entry |
+| `kind` | string | `chat` or `embedding` |
+| `context_window` | integer | Context window in tokens, resolved the same way as in the model list |
+| `context_window_source` | string | `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`; only `config` and `provider` are confirmed runtime values |
 | `estimated_available_context` | integer | Context remaining after system prompt overhead |
 | `max_output_tokens` | integer | Maximum output tokens per response |
 | `supports_thinking` | boolean | Whether the model supports chain-of-thought reasoning |
@@ -3089,7 +3093,7 @@ Each message in `conversation_history`:
 **Errors:**
 
 - `400 Bad Request`: Empty input
-- `503 Service Unavailable`: No chat provider reachable (Ollama unreachable and no other provider configured) or all GPU threads busy
+- `503 Service Unavailable`: Chat backend not configured, provider not reachable, or all GPU threads busy
 
 When busy, the 503 response is RFC 9457 problem+json and sets a `Retry-After`
 header (the delay is in the header, not a body field):
@@ -3135,7 +3139,7 @@ GET /api/v1/chat/models
 Authorization: Bearer <ACCESS_TOKEN>
 ```
 
-Returns the models capable of chat: installed Ollama models (excluding embedding-only models) plus the configured generation model of each non-Ollama provider (llama.cpp, OpenAI, OpenRouter).
+Returns the configured models capable of chat: installed Ollama models plus the configured generation model of each non-Ollama provider (llama.cpp, OpenAI, OpenRouter). Embedding-only models are excluded for every provider. This is a configuration/catalog view with best-effort metadata, not a health check: an entry does not mean its provider is currently reachable (use `GET /health`).
 
 **Response (200 OK):**
 
@@ -3173,13 +3177,14 @@ Returns the models capable of chat: installed Ollama models (excluding embedding
 ```
 
 - `kind` is `chat` or `embedding`. Use it, not `context_window == 0`, to tell embedding models apart.
-- `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported metadata (the provider's `/models` response), the static model registry, and finally a conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier (`config`, `provider`, `registry`, `default`, `unknown`).
-- `model` is the slug to send back in chat requests: bare for the default provider, provider-qualified (`ollama:name`, `llamacpp:name`) otherwise.
+- `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported runtime context (the provider's `/models` response), the static model registry, an estimate from a provider-reported training maximum, and finally a heuristic default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier: `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`. Only `config` and `provider` are confirmed runtime values; `provider_training_estimate` (for example llama.cpp `meta.n_ctx_train`, capped at the default window) and `default` are estimates, because a server may run with a smaller context than the model was trained for. Set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact budgeting.
+- Provider metadata is fetched best-effort through the outbound destination policy and cached; a failure never fails the request, the entry is listed from the lower tiers.
+- `model` is the slug to send back in chat requests: bare for the default provider, provider-qualified (`ollama:name`, `llamacpp:name`, `openai:name`) otherwise. The chat response `model_info.model` carries the same slug and the same resolved metadata for the same selection, and the request `model` accepts any configured provider's slug.
 - Numeric fields with no known value (`max_output_tokens`, `speed_tok_s`) are `0`. `default_model` is the model the server uses when a chat request names none.
 
 **Errors:**
 
-- `503 Service Unavailable`: No chat provider reachable (Ollama unreachable and no other provider configured)
+- `503 Service Unavailable`: No chat model catalog available (Ollama discovery failed and no other generation provider is configured). A 200 does not imply any provider is reachable.
 
 **Example:**
 

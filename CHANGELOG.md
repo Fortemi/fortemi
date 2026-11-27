@@ -14,15 +14,29 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
   every model with `context_window <= 0`, so an OpenAI-compatible or llama.cpp
   deployment (for example a Codex proxy model) produced an empty picker. The
   window now resolves from explicit config (`MATRIC_CHAT_CONTEXT_WINDOWS`), the
-  provider's `/models` metadata, the registry, then a conservative 8192-token
-  default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`). The endpoint now also lists the
+  provider's `/models` runtime context, the registry, a capped estimate from a
+  provider-reported training maximum, then an 8192-token heuristic default
+  (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`). The endpoint now also lists the
   configured generation model of each non-Ollama provider, and no longer returns
-  503 when Ollama is unreachable but another provider is configured.
+  503 when Ollama is unreachable but another provider is configured; the list is a
+  configuration/catalog view, not a health signal.
+- Provider model metadata is fetched through the outbound inference destination
+  policy (DNS pinned, no redirects or proxies, denied address classes), is bounded
+  (4 MiB, 4096 entries, 512-byte ids), and is served from a shared TTL cache with
+  single-flight refresh and stale-while-error. Ollama discovery for the list has an
+  explicit deadline and cannot hold back other providers' entries.
+- `POST /api/v1/chat` and `/chat/stream` accept the provider-qualified slugs the
+  list advertises (`ollama:qwen3:8b` previously returned 400 when another provider
+  was the default); the sync response `model_info` now carries the same identity and
+  resolved metadata as the list entry.
+- Model `kind` uses the configured generation role or a known capability before a
+  case-insensitive name heuristic, and embedding-only models are excluded for every
+  provider.
 
 ### Added
 
 - `kind` (`chat` or `embedding`) and `context_window_source` (`config`, `provider`,
-  `registry`, `default`, `unknown`) on chat model entries, so clients no longer infer
+  `registry`, `provider_training_estimate`, `default`, `unknown`) on chat model entries, so clients no longer infer
   embedding models from `context_window == 0`. `context_window` is unchanged. The
   OpenAPI contract now publishes the `ListChatModelsResponse` and `ChatModelInfo`
   schemas.

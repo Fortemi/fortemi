@@ -1613,9 +1613,11 @@ paths:
       description: |-
         Acquires a GPU semaphore permit (non-blocking), calls Ollama directly,
         and returns the response. Returns 503 if no permits available.
-        Supports optional model selection via the `model` field — must be an
-        installed Ollama model with language capability. Response includes
-        model metadata (context window, thinking support, speed).
+        Supports optional model selection via the `model` field: any configured
+        provider's model, bare or provider-qualified (an Ollama model must be
+        installed and not embedding-only). The response `model_info` carries the same
+        identity and resolved metadata as the matching `GET /api/v1/chat/models`
+        entry (context window and its source, thinking support, speed).
       operationId: chat_handler
       requestBody:
         content:
@@ -1653,21 +1655,27 @@ paths:
       description: |-
         Returns every installed Ollama model that supports text generation (i.e., not
         embedding-only) plus the configured generation model of each non-Ollama
-        provider. `context_window` is resolved from operator config
-        (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported metadata from the
-        provider's `/models` response, then the model profile registry, then a
-        conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never
-        0 for a chat model; `kind` distinguishes chat from embedding models.
+        provider. This is a configuration/catalog view; it is not a health check, and
+        a 200 does not mean any provider is reachable (use `/health`).
+
+        `context_window` is resolved from operator config
+        (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported runtime context from the
+        provider's `/models` response (fetched best-effort through the outbound
+        destination policy and cached), then the model profile registry, then an
+        estimate from a provider-reported training maximum, then a heuristic default
+        (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
+        `context_window_source` says how trustworthy it is. Metadata failure never
+        fails the request: the entry is listed from the lower tiers.
       operationId: list_chat_models
       responses:
         '200':
-          description: Available chat models
+          description: Configured chat models with best-effort metadata; not a provider health signal
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ListChatModelsResponse'
         '503':
-          description: No chat provider reachable
+          description: 'No chat model catalog available: Ollama discovery failed and no other generation provider is configured. This reflects discovery and configuration only; provider reachability is not otherwise reported here'
         '429':
           content:
             application/problem+json:
@@ -10504,14 +10512,21 @@ components:
           description: |-
             Context window in tokens. Always greater than 0 for `kind: "chat"`;
             0 only for embedding models with no known window. Resolved in order:
-            operator config, provider-reported metadata, static registry, default.
+            operator config, provider-reported runtime context, static registry,
+            provider-reported training maximum (an estimate), default. Only
+            `config` and `provider` are confirmed runtime values; see
+            `context_window_source`.
           minimum: 0
         context_window_source:
           type: string
           description: |-
-            Where `context_window` came from: `config`, `provider`, `registry`,
-            `default` (conservative fallback, see `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`)
-            or `unknown`.
+            Where `context_window` came from: `config` (operator override),
+            `provider` (runtime context reported by the provider), `registry`
+            (static profile), `provider_training_estimate` (derived from a
+            training-only maximum such as llama.cpp `n_ctx_train`; the runtime
+            context may be smaller, set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact
+            budgeting), `default` (heuristic fallback, see
+            `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`) or `unknown`.
         estimated_available_context:
           type: integer
           description: Estimated available context after system prompt overhead (tokens).
@@ -10533,8 +10548,10 @@ components:
         model:
           type: string
           description: |-
-            Model slug used for this request (e.g., "qwen3:8b"). Provider-qualified
-            (`llamacpp:name`) unless the model belongs to the default provider.
+            Canonical model slug (e.g., "qwen3:8b"): bare for the default provider,
+            provider-qualified (`openai:gpt-4o`) otherwise. It is the same string in
+            `GET /api/v1/chat/models` and in the chat response for the same selection,
+            and is valid as the request `model`.
         parameter_size:
           type:
           - string
@@ -10576,7 +10593,11 @@ components:
           - 'null'
           description: |-
             Optional model slug override. If omitted, uses the server's default generation model.
-            Must be an installed Ollama model with "language" capability.
+            Accepts a model of any configured provider, bare (routed to the default
+            provider) or provider-qualified (`ollama:qwen3:8b`, `openai:gpt-4o`,
+            `llamacpp:name`); send a `model` slug returned by `GET /api/v1/chat/models`
+            unchanged. An Ollama model must be installed and not embedding-only; other
+            providers validate the model when it is used.
     ChunkingStrategy:
       type: string
       description: Chunking strategy for document processing.
@@ -13793,10 +13814,12 @@ components:
           items:
             $ref: '#/components/schemas/ChatModelInfo'
           description: |-
-            Chat-capable models: installed Ollama models (excluding embedding-only
-            models) plus the generation model configured for each non-Ollama
-            provider (llama.cpp, OpenAI, OpenRouter). Every entry has a positive
-            `context_window`.
+            Configured chat models: installed Ollama models plus the generation model
+            configured for each non-Ollama provider (llama.cpp, OpenAI, OpenRouter).
+            Embedding-only models are excluded for every provider, so every entry has
+            `kind: "chat"` and a positive `context_window`. This is a configuration
+            and catalog view with best-effort metadata, not a health signal: an
+            entry does not mean its provider is currently reachable.
     ListModelsResponse:
       type: object
       description: Response from the model discovery endpoint.

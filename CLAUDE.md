@@ -209,14 +209,14 @@ OpenAI-compatible protocol with mandatory routing/attribution headers. **No embe
 
 ### Chat Model Context Windows
 
-`GET /api/v1/chat/models` never reports `context_window: 0` for a chat model (#1347). The window resolves in order: explicit config, provider-reported metadata, the static model registry, then a conservative default. Each entry also carries `kind` (`chat` or `embedding`) and `context_window_source` (`config`, `provider`, `registry`, `default`, `unknown`).
+`GET /api/v1/chat/models` never reports `context_window: 0` for a chat model (#1347). The window resolves in order: explicit config, provider-reported runtime context, the static model registry, an estimate from a provider-reported training maximum, then a heuristic default. Each entry also carries `kind` (`chat` or `embedding`) and `context_window_source` (`config`, `provider`, `registry`, `provider_training_estimate`, `default`, `unknown`); only `config` and `provider` are confirmed runtime values. The list is a configuration/catalog view with best-effort metadata, not a health check.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `MATRIC_CHAT_CONTEXT_WINDOWS` | *(none)* | Per-model overrides, comma-separated `model=tokens` (e.g., `llamacpp:gpt-6.1-sol=272000,qwen3:8b=32768`). A provider-qualified key wins over a bare key |
-| `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW` | `8192` | Fallback for chat models no other source describes |
+| `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW` | `8192` | Heuristic fallback (and cap for training-maximum estimates) for chat models no other source describes; a server launched with a smaller context can still overrun it, so set `MATRIC_CHAT_CONTEXT_WINDOWS` when the real value is known |
 
-Provider-reported metadata is read from the OpenAI-compatible `GET {base_url}/models` response (`context_length`, `context_window`, `max_model_len`, or llama.cpp `meta.n_ctx_train`). Ollama's model list carries no context size, so Ollama models use config, the registry, or the default.
+Provider metadata is read from the OpenAI-compatible `GET {base_url}/models` response. Runtime fields are `context_length`, `context_window`, `max_model_len` and `meta.n_ctx`; llama.cpp `meta.n_ctx_train` is only the training maximum and yields a capped `provider_training_estimate`. The fetch is made through the outbound inference destination policy (DNS pinned, no redirects or proxies, denied address classes), bounded to 4 MiB / 4096 entries, and cached per provider and base URL (5 minute TTL, stale values served for up to 1 hour on error, one refresh in flight). Ollama's model list carries no context size, so Ollama models use config, the registry, or the default. Embedding-only models are excluded for every provider; a model configured as a provider's generation model is never classed as embedding by its name.
 
 ### Independent Embedding/Generation Routing
 

@@ -57,7 +57,11 @@ pub struct ChatRequest {
     /// The user's message text.
     pub input: String,
     /// Optional model slug override. If omitted, uses the server's default generation model.
-    /// Must be an installed Ollama model with "language" capability.
+    /// Accepts a model of any configured provider, bare (routed to the default
+    /// provider) or provider-qualified (`ollama:qwen3:8b`, `openai:gpt-4o`,
+    /// `llamacpp:name`); send a `model` slug returned by `GET /api/v1/chat/models`
+    /// unchanged. An Ollama model must be installed and not embedding-only; other
+    /// providers validate the model when it is used.
     #[serde(default)]
     pub model: Option<String>,
     /// Optional context for RAG-style grounding.
@@ -191,8 +195,10 @@ pub enum ChatModelKind {
 /// context budget, thinking capability, and speed expectations.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ChatModelInfo {
-    /// Model slug used for this request (e.g., "qwen3:8b"). Provider-qualified
-    /// (`llamacpp:name`) unless the model belongs to the default provider.
+    /// Canonical model slug (e.g., "qwen3:8b"): bare for the default provider,
+    /// provider-qualified (`openai:gpt-4o`) otherwise. It is the same string in
+    /// `GET /api/v1/chat/models` and in the chat response for the same selection,
+    /// and is valid as the request `model`.
     pub model: String,
     /// Model kind. Clients should use this, not `context_window == 0`, to tell
     /// embedding models from chat models.
@@ -302,9 +308,11 @@ const SYSTEM_PROMPT_OVERHEAD_TOKENS: usize = 200;
 ///
 /// Acquires a GPU semaphore permit (non-blocking), calls Ollama directly,
 /// and returns the response. Returns 503 if no permits available.
-/// Supports optional model selection via the `model` field — must be an
-/// installed Ollama model with language capability. Response includes
-/// model metadata (context window, thinking support, speed).
+/// Supports optional model selection via the `model` field: any configured
+/// provider's model, bare or provider-qualified (an Ollama model must be
+/// installed and not embedding-only). The response `model_info` carries the same
+/// identity and resolved metadata as the matching `GET /api/v1/chat/models`
+/// entry (context window and its source, thinking support, speed).
 #[utoipa::path(
     post,
     path = "/api/v1/chat",
@@ -1251,10 +1259,12 @@ pub async fn chat_stream_handler(
 /// Response from GET /api/v1/chat/models.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ListChatModelsResponse {
-    /// Chat-capable models: installed Ollama models (excluding embedding-only
-    /// models) plus the generation model configured for each non-Ollama
-    /// provider (llama.cpp, OpenAI, OpenRouter). Every entry has a positive
-    /// `context_window`.
+    /// Configured chat models: installed Ollama models plus the generation model
+    /// configured for each non-Ollama provider (llama.cpp, OpenAI, OpenRouter).
+    /// Embedding-only models are excluded for every provider, so every entry has
+    /// `kind: "chat"` and a positive `context_window`. This is a configuration
+    /// and catalog view with best-effort metadata, not a health signal: an
+    /// entry does not mean its provider is currently reachable.
     pub models: Vec<ChatModelInfo>,
     /// The server's default chat model slug.
     pub default_model: String,
@@ -1273,18 +1283,24 @@ impl std::fmt::Debug for ListChatModelsResponse {
 ///
 /// Returns every installed Ollama model that supports text generation (i.e., not
 /// embedding-only) plus the configured generation model of each non-Ollama
-/// provider. `context_window` is resolved from operator config
-/// (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported metadata from the
-/// provider's `/models` response, then the model profile registry, then a
-/// conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never
-/// 0 for a chat model; `kind` distinguishes chat from embedding models.
+/// provider. This is a configuration/catalog view; it is not a health check, and
+/// a 200 does not mean any provider is reachable (use `/health`).
+///
+/// `context_window` is resolved from operator config
+/// (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported runtime context from the
+/// provider's `/models` response (fetched best-effort through the outbound
+/// destination policy and cached), then the model profile registry, then an
+/// estimate from a provider-reported training maximum, then a heuristic default
+/// (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
+/// `context_window_source` says how trustworthy it is. Metadata failure never
+/// fails the request: the entry is listed from the lower tiers.
 #[utoipa::path(
     get,
     path = "/api/v1/chat/models",
     tag = "Chat",
     responses(
-        (status = 200, description = "Available chat models", body = ListChatModelsResponse),
-        (status = 503, description = "No chat provider reachable"),
+        (status = 200, description = "Configured chat models with best-effort metadata; not a provider health signal", body = ListChatModelsResponse),
+        (status = 503, description = "No chat model catalog available: Ollama discovery failed and no other generation provider is configured. This reflects discovery and configuration only; provider reachability is not otherwise reported here"),
     )
 )]
 pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoResponse {
