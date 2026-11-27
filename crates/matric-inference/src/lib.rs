@@ -34,6 +34,7 @@
 //! ```
 
 pub mod capabilities;
+pub mod chat_context;
 pub mod circuit_breaker;
 pub mod config;
 pub mod destination_policy;
@@ -79,6 +80,10 @@ pub use openai::{OpenAIBackend, OpenAIConfig};
 
 pub use capabilities::{
     known_model_capabilities, Capability, CapabilityRating, ModelCapabilities, QualityTier,
+};
+pub use chat_context::{
+    ContextWindowConfig, ContextWindowSource, ProviderModelEntry, ResolvedContextWindow,
+    DEFAULT_CHAT_CONTEXT_WINDOW,
 };
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitState};
 pub use destination_policy::{

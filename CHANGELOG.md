@@ -7,6 +7,33 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
 
 ## [Unreleased]
 
+### Fixed
+
+- `GET /api/v1/chat/models` no longer reports `context_window: 0` for a configured
+  chat model that is absent from the static profile registry (#1347). HotM drops
+  every model with `context_window <= 0`, so an OpenAI-compatible or llama.cpp
+  deployment (for example a Codex proxy model) produced an empty picker. The
+  window now resolves from explicit config (`MATRIC_CHAT_CONTEXT_WINDOWS`), the
+  provider's `/models` metadata, the registry, then a conservative 8192-token
+  default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`). The endpoint now also lists the
+  configured generation model of each non-Ollama provider, and no longer returns
+  503 when Ollama is unreachable but another provider is configured.
+
+### Added
+
+- `kind` (`chat` or `embedding`) and `context_window_source` (`config`, `provider`,
+  `registry`, `default`, `unknown`) on chat model entries, so clients no longer infer
+  embedding models from `context_window == 0`. `context_window` is unchanged. The
+  OpenAPI contract now publishes the `ListChatModelsResponse` and `ChatModelInfo`
+  schemas.
+
+### Changed
+
+- Chat model slugs from `GET /api/v1/chat/models` are bare for the default provider
+  and provider-qualified (`ollama:name`, `llamacpp:name`) otherwise, so a listed
+  slug always routes to the provider that reported it. Previously Ollama slugs were
+  always bare, which misrouted when another provider was the default.
+
 ## [2026.11.2] - 2026-11-24
 
 ### Highlights

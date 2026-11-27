@@ -1649,17 +1649,25 @@ paths:
     get:
       tags:
       - Chat
-      summary: GET /api/v1/chat/models — list installed models available for chat.
+      summary: GET /api/v1/chat/models — list models available for chat.
       description: |-
         Returns every installed Ollama model that supports text generation (i.e., not
-        embedding-only), enriched with context window, thinking capability, speed,
-        and parameter size from the model profile registry.
+        embedding-only) plus the configured generation model of each non-Ollama
+        provider. `context_window` is resolved from operator config
+        (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported metadata from the
+        provider's `/models` response, then the model profile registry, then a
+        conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never
+        0 for a chat model; `kind` distinguishes chat from embedding models.
       operationId: list_chat_models
       responses:
         '200':
           description: Available chat models
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListChatModelsResponse'
         '503':
-          description: Ollama not reachable
+          description: No chat provider reachable
         '429':
           content:
             application/problem+json:
@@ -10475,6 +10483,79 @@ components:
           type: string
         role:
           type: string
+    ChatModelInfo:
+      type: object
+      description: |-
+        Model metadata included in every chat response so clients can display
+        context budget, thinking capability, and speed expectations.
+      required:
+      - model
+      - kind
+      - context_window
+      - context_window_source
+      - estimated_available_context
+      - max_output_tokens
+      - supports_thinking
+      - thinking_type
+      - speed_tok_s
+      properties:
+        context_window:
+          type: integer
+          description: |-
+            Context window in tokens. Always greater than 0 for `kind: "chat"`;
+            0 only for embedding models with no known window. Resolved in order:
+            operator config, provider-reported metadata, static registry, default.
+          minimum: 0
+        context_window_source:
+          type: string
+          description: |-
+            Where `context_window` came from: `config`, `provider`, `registry`,
+            `default` (conservative fallback, see `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`)
+            or `unknown`.
+        estimated_available_context:
+          type: integer
+          description: Estimated available context after system prompt overhead (tokens).
+          minimum: 0
+        family:
+          type:
+          - string
+          - 'null'
+          description: Model family (e.g., "qwen3", "llama") if known.
+        kind:
+          $ref: '#/components/schemas/ChatModelKind'
+          description: |-
+            Model kind. Clients should use this, not `context_window == 0`, to tell
+            embedding models from chat models.
+        max_output_tokens:
+          type: integer
+          description: Maximum output tokens the model can generate (0 if unknown).
+          minimum: 0
+        model:
+          type: string
+          description: |-
+            Model slug used for this request (e.g., "qwen3:8b"). Provider-qualified
+            (`llamacpp:name`) unless the model belongs to the default provider.
+        parameter_size:
+          type:
+          - string
+          - 'null'
+          description: Model parameter size (e.g., "8.2B") if known.
+        speed_tok_s:
+          type: number
+          format: float
+          description: Output speed in tokens/sec (0.0 if unknown).
+        supports_thinking:
+          type: boolean
+          description: Whether this model has thinking/reasoning capability.
+        thinking_type:
+          type: string
+          description: Thinking type label (e.g., "explicit_tags", "verbose_reasoning", "none").
+    ChatModelKind:
+      type: string
+      description: Whether a listed model is a chat (generation) model or an embedding model.
+      enum:
+      - chat
+      - embedding
     ChatRequest:
       type: object
       description: Chat request matching the HotM UI contract.
@@ -13697,6 +13778,25 @@ components:
           type:
           - string
           - 'null'
+    ListChatModelsResponse:
+      type: object
+      description: Response from GET /api/v1/chat/models.
+      required:
+      - models
+      - default_model
+      properties:
+        default_model:
+          type: string
+          description: The server's default chat model slug.
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChatModelInfo'
+          description: |-
+            Chat-capable models: installed Ollama models (excluding embedding-only
+            models) plus the generation model configured for each non-Ollama
+            provider (llama.cpp, OpenAI, OpenRouter). Every entry has a positive
+            `context_window`.
     ListModelsResponse:
       type: object
       description: Response from the model discovery endpoint.

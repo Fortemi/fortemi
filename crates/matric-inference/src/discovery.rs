@@ -68,10 +68,7 @@ impl fmt::Debug for DiscoveredModel {
 impl DiscoveredModel {
     /// Check if this is likely an embedding model.
     pub fn is_likely_embedding(&self) -> bool {
-        self.name.contains("embed")
-            || self.name.contains("nomic")
-            || self.name.contains("mxbai")
-            || self.name.contains("bge")
+        crate::chat_context::is_likely_embedding_name(&self.name)
     }
 
     /// Get model size in human-readable format.

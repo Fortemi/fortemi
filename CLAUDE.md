@@ -207,6 +207,17 @@ OpenAI-compatible protocol with mandatory routing/attribution headers. **No embe
 | `OPENROUTER_HTTP_REFERER` | No | `https://fortemi.io` | Routing rules + analytics |
 | `OPENROUTER_APP_NAME` | No | `Fortemi` | App attribution (`X-Title` header) |
 
+### Chat Model Context Windows
+
+`GET /api/v1/chat/models` never reports `context_window: 0` for a chat model (#1347). The window resolves in order: explicit config, provider-reported metadata, the static model registry, then a conservative default. Each entry also carries `kind` (`chat` or `embedding`) and `context_window_source` (`config`, `provider`, `registry`, `default`, `unknown`).
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MATRIC_CHAT_CONTEXT_WINDOWS` | *(none)* | Per-model overrides, comma-separated `model=tokens` (e.g., `llamacpp:gpt-6.1-sol=272000,qwen3:8b=32768`). A provider-qualified key wins over a bare key |
+| `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW` | `8192` | Fallback for chat models no other source describes |
+
+Provider-reported metadata is read from the OpenAI-compatible `GET {base_url}/models` response (`context_length`, `context_window`, `max_model_len`, or llama.cpp `meta.n_ctx_train`). Ollama's model list carries no context size, so Ollama models use config, the registry, or the default.
+
 ### Independent Embedding/Generation Routing
 
 Set `MATRIC_EMBEDDING_PROVIDER` to a different provider id than `MATRIC_INFERENCE_DEFAULT` to route embedding calls separately from chat. The override is validated against the catalog: it must point at a registered provider with the Embedding capability.

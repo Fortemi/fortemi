@@ -25,6 +25,9 @@ use matric_api::services::ChatStreamStore;
 use matric_core::GenerationBackend;
 
 use crate::{ApiError, AppState};
+use matric_inference::chat_context::{
+    fetch_openai_compatible_models, is_likely_embedding_name, ContextWindowConfig,
+};
 use matric_inference::discovery::ModelDiscovery;
 use matric_inference::profiles::ModelRegistry;
 use uuid::Uuid;
@@ -170,14 +173,34 @@ impl std::fmt::Debug for ChatAction {
     }
 }
 
+/// Whether a listed model is a chat (generation) model or an embedding model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatModelKind {
+    /// Text-generation model usable with the chat endpoints.
+    Chat,
+    /// Embedding-only model.
+    Embedding,
+}
+
 /// Model metadata included in every chat response so clients can display
 /// context budget, thinking capability, and speed expectations.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ChatModelInfo {
-    /// Model slug used for this request (e.g., "qwen3:8b").
+    /// Model slug used for this request (e.g., "qwen3:8b"). Provider-qualified
+    /// (`llamacpp:name`) unless the model belongs to the default provider.
     pub model: String,
-    /// Native context window in tokens (0 if unknown).
+    /// Model kind. Clients should use this, not `context_window == 0`, to tell
+    /// embedding models from chat models.
+    pub kind: ChatModelKind,
+    /// Context window in tokens. Always greater than 0 for `kind: "chat"`;
+    /// 0 only for embedding models with no known window. Resolved in order:
+    /// operator config, provider-reported metadata, static registry, default.
     pub context_window: usize,
+    /// Where `context_window` came from: `config`, `provider`, `registry`,
+    /// `default` (conservative fallback, see `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`)
+    /// or `unknown`.
+    pub context_window_source: String,
     /// Estimated available context after system prompt overhead (tokens).
     pub estimated_available_context: usize,
     /// Maximum output tokens the model can generate (0 if unknown).
@@ -200,7 +223,12 @@ impl std::fmt::Debug for ChatModelInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChatModelInfo")
             .field("model_len", &chat_text_len(&self.model))
+            .field("kind", &self.kind)
             .field("context_window", &self.context_window)
+            .field(
+                "context_window_source_len",
+                &chat_text_len(&self.context_window_source),
+            )
             .field(
                 "estimated_available_context",
                 &self.estimated_available_context,
@@ -341,7 +369,18 @@ pub async fn chat_handler(
     // 5. Look up model profile for metadata
     let registry = ModelRegistry::new();
     let model_name = chat_backend.model_name();
-    let model_info = build_model_info(model_name, &registry);
+    let provider_id = match requested_model {
+        Some(slug) => state.provider_registry().parse_slug(slug).provider_id,
+        None => state.provider_registry().default_provider().to_string(),
+    };
+    let model_info = build_model_info(
+        &provider_id,
+        model_name,
+        model_name,
+        &registry,
+        &ContextWindowConfig::from_env(),
+        None,
+    );
 
     // 6. Build conversation messages
     let mut prompt = String::new();
@@ -463,36 +502,88 @@ async fn validate_chat_model(
     Ok(())
 }
 
-/// Build ChatModelInfo from the profile registry (if known) or with sensible defaults.
-fn build_model_info(model_name: &str, registry: &ModelRegistry) -> ChatModelInfo {
-    match registry.get(model_name) {
-        Some(profile) => ChatModelInfo {
-            model: model_name.to_string(),
-            context_window: profile.native_context,
-            estimated_available_context: profile
-                .native_context
-                .saturating_sub(SYSTEM_PROMPT_OVERHEAD_TOKENS),
-            max_output_tokens: profile.max_output,
-            supports_thinking: profile.is_thinking_model(),
-            thinking_type: serde_json::to_value(profile.thinking_type)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| "unknown".to_string()),
-            speed_tok_s: profile.speed_tok_s,
-            parameter_size: Some(profile.size.clone()),
-            family: Some(profile.family.clone()),
-        },
-        None => ChatModelInfo {
-            model: model_name.to_string(),
-            context_window: 0,
-            estimated_available_context: 0,
-            max_output_tokens: 0,
-            supports_thinking: false,
-            thinking_type: "unknown".to_string(),
-            speed_tok_s: 0.0,
-            parameter_size: None,
-            family: None,
-        },
+/// Build ChatModelInfo for `model_name` served by `provider_id`.
+///
+/// The context window follows `ContextWindowConfig::resolve` precedence:
+/// operator override, `provider_reported`, static registry, then the
+/// conservative default for chat models (never 0 for `kind: chat`).
+/// `slug` is the identifier clients send back as the chat `model`.
+fn build_model_info(
+    provider_id: &str,
+    slug: &str,
+    model_name: &str,
+    registry: &ModelRegistry,
+    config: &ContextWindowConfig,
+    provider_reported: Option<usize>,
+) -> ChatModelInfo {
+    let kind = if is_likely_embedding_name(model_name) {
+        ChatModelKind::Embedding
+    } else {
+        ChatModelKind::Chat
+    };
+    let profile = registry.get(model_name);
+    let ctx = config.resolve(
+        provider_id,
+        model_name,
+        provider_reported,
+        profile.map(|p| p.native_context),
+        kind == ChatModelKind::Chat,
+    );
+    let (max_output_tokens, supports_thinking, thinking_type, speed_tok_s, size, family) =
+        match profile {
+            Some(p) => (
+                p.max_output,
+                p.is_thinking_model(),
+                serde_json::to_value(p.thinking_type)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_else(|| "unknown".to_string()),
+                p.speed_tok_s,
+                Some(p.size.clone()),
+                Some(p.family.clone()),
+            ),
+            None => (0, false, "unknown".to_string(), 0.0, None, None),
+        };
+    ChatModelInfo {
+        model: slug.to_string(),
+        kind,
+        context_window: ctx.tokens,
+        context_window_source: ctx.source.as_str().to_string(),
+        estimated_available_context: ctx.tokens.saturating_sub(SYSTEM_PROMPT_OVERHEAD_TOKENS),
+        max_output_tokens,
+        supports_thinking,
+        thinking_type,
+        speed_tok_s,
+        parameter_size: size,
+        family,
+    }
+}
+
+/// Slug clients send back to select a model: bare for the default provider
+/// (matches `default_model`), provider-qualified otherwise.
+fn model_slug(provider_id: &str, default_provider: &str, model: &str) -> String {
+    if provider_id == default_provider {
+        model.to_string()
+    } else {
+        format!("{provider_id}:{model}")
+    }
+}
+
+/// The generation model configured for a non-Ollama provider.
+/// Mirrors the env defaults used by provider resolution and `/api/v1/models`.
+fn configured_generation_model(provider_id: &str) -> Option<String> {
+    match provider_id {
+        "openai" => {
+            Some(std::env::var("OPENAI_GEN_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()))
+        }
+        "openrouter" => Some(
+            std::env::var("OPENROUTER_GEN_MODEL")
+                .unwrap_or_else(|_| "anthropic/claude-sonnet-4".to_string()),
+        ),
+        "llamacpp" => {
+            Some(std::env::var("LLAMACPP_GEN_MODEL").unwrap_or_else(|_| "default".to_string()))
+        }
+        _ => None,
     }
 }
 
@@ -1115,9 +1206,12 @@ pub async fn chat_stream_handler(
 // =============================================================================
 
 /// Response from GET /api/v1/chat/models.
-#[derive(Serialize)]
+#[derive(Serialize, utoipa::ToSchema)]
 pub struct ListChatModelsResponse {
-    /// All installed Ollama models capable of chat (excludes embedding-only models).
+    /// Chat-capable models: installed Ollama models (excluding embedding-only
+    /// models) plus the generation model configured for each non-Ollama
+    /// provider (llama.cpp, OpenAI, OpenRouter). Every entry has a positive
+    /// `context_window`.
     pub models: Vec<ChatModelInfo>,
     /// The server's default chat model slug.
     pub default_model: String,
@@ -1132,18 +1226,22 @@ impl std::fmt::Debug for ListChatModelsResponse {
     }
 }
 
-/// GET /api/v1/chat/models — list installed models available for chat.
+/// GET /api/v1/chat/models — list models available for chat.
 ///
 /// Returns every installed Ollama model that supports text generation (i.e., not
-/// embedding-only), enriched with context window, thinking capability, speed,
-/// and parameter size from the model profile registry.
+/// embedding-only) plus the configured generation model of each non-Ollama
+/// provider. `context_window` is resolved from operator config
+/// (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported metadata from the
+/// provider's `/models` response, then the model profile registry, then a
+/// conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never
+/// 0 for a chat model; `kind` distinguishes chat from embedding models.
 #[utoipa::path(
     get,
     path = "/api/v1/chat/models",
     tag = "Chat",
     responses(
-        (status = 200, description = "Available chat models"),
-        (status = 503, description = "Ollama not reachable"),
+        (status = 200, description = "Available chat models", body = ListChatModelsResponse),
+        (status = 503, description = "No chat provider reachable"),
     )
 )]
 pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoResponse {
@@ -1153,22 +1251,21 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
 
     let discovery = ModelDiscovery::new(&ollama_base_url);
     let discovered = match discovery.discover_models().await {
-        Ok(result) => result,
+        Ok(result) => Some(result),
         Err(e) => {
             let diagnostic = e.to_string();
             warn!(
                 error_len = diagnostic.chars().count(),
                 "Failed to discover chat models"
             );
-            return ApiError::ProviderFailure {
-                capability: "Chat model discovery",
-                detail: CHAT_MODEL_DISCOVERY_FAILURE_DETAIL.to_string(),
-            }
-            .into_response();
+            None
         }
     };
 
     let registry = ModelRegistry::new();
+    let config = ContextWindowConfig::from_env();
+    let provider_registry = state.provider_registry();
+    let default_provider = provider_registry.default_provider().to_string();
 
     // Default model: from generation_backend if configured, else from env
     let default_model = state
@@ -1180,12 +1277,16 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
                 .unwrap_or_else(|_| matric_core::defaults::GEN_MODEL.to_string())
         });
 
-    let models: Vec<ChatModelInfo> = discovered
-        .models
-        .iter()
-        .filter(|m| !m.is_likely_embedding())
-        .map(|m| {
-            let mut info = build_model_info(&m.name, &registry);
+    let mut models: Vec<ChatModelInfo> = Vec::new();
+
+    if let Some(discovered) = discovered.as_ref() {
+        for m in discovered
+            .models
+            .iter()
+            .filter(|m| !m.is_likely_embedding())
+        {
+            let slug = model_slug("ollama", &default_provider, &m.name);
+            let mut info = build_model_info("ollama", &slug, &m.name, &registry, &config, None);
             // For models not in the profile registry, fill in what we can from Ollama discovery
             if info.parameter_size.is_none() {
                 info.parameter_size = m.parameter_size.clone();
@@ -1193,9 +1294,75 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
             if info.family.is_none() {
                 info.family = m.family.clone();
             }
-            info
-        })
-        .collect();
+            models.push(info);
+        }
+    }
+
+    // Configured generation models of non-Ollama providers. The provider's
+    // OpenAI-compatible `/models` list is consulted only for context metadata
+    // (and skipped when an operator override already decides the window).
+    let client = reqwest::Client::new();
+    let mut provider_models = Vec::new();
+    for id in provider_registry.provider_ids() {
+        if id == "ollama" {
+            continue;
+        }
+        let Some(provider) = provider_registry.get_provider(id) else {
+            continue;
+        };
+        if !provider
+            .capabilities
+            .contains(&matric_inference::ProviderCapability::Generation)
+        {
+            continue;
+        }
+        let model = if provider.id == default_provider {
+            default_model.clone()
+        } else {
+            match configured_generation_model(&provider.id) {
+                Some(m) => m,
+                None => continue,
+            }
+        };
+        provider_models.push((provider.clone(), model));
+    }
+
+    let fetched = futures::future::join_all(provider_models.iter().map(|(provider, model)| {
+        let client = &client;
+        let config = &config;
+        async move {
+            if config.override_for(&provider.id, model).is_some() {
+                return None;
+            }
+            fetch_openai_compatible_models(client, &provider.base_url, provider.api_key.as_deref())
+                .await
+        }
+    }))
+    .await;
+
+    for ((provider, model), listing) in provider_models.iter().zip(fetched) {
+        let reported = listing
+            .as_ref()
+            .and_then(|l| l.iter().find(|e| &e.id == model))
+            .and_then(|e| e.context_window);
+        let slug = model_slug(&provider.id, &default_provider, model);
+        if models.iter().any(|m| m.model == slug) {
+            continue;
+        }
+        let mut info = build_model_info(&provider.id, &slug, model, &registry, &config, reported);
+        if info.family.is_none() {
+            info.family = Some(provider.id.clone());
+        }
+        models.push(info);
+    }
+
+    if discovered.is_none() && provider_models.is_empty() {
+        return ApiError::ProviderFailure {
+            capability: "Chat model discovery",
+            detail: CHAT_MODEL_DISCOVERY_FAILURE_DETAIL.to_string(),
+        }
+        .into_response();
+    }
 
     let response = ListChatModelsResponse {
         models,
@@ -1233,7 +1400,14 @@ mod tests {
     #[test]
     fn test_build_model_info_known_model() {
         let registry = ModelRegistry::new();
-        let info = build_model_info("qwen3:8b", &registry);
+        let info = build_model_info(
+            "ollama",
+            "qwen3:8b",
+            "qwen3:8b",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
         assert_eq!(info.model, "qwen3:8b");
         assert!(info.context_window > 0);
         assert!(info.estimated_available_context > 0);
@@ -1245,14 +1419,134 @@ mod tests {
     }
 
     #[test]
-    fn test_build_model_info_unknown_model() {
+    fn test_build_model_info_unknown_model_gets_default_window() {
+        // #1347: a model absent from the static registry must not report 0.
         let registry = ModelRegistry::new();
-        let info = build_model_info("totally-unknown:latest", &registry);
-        assert_eq!(info.model, "totally-unknown:latest");
-        assert_eq!(info.context_window, 0);
-        assert_eq!(info.estimated_available_context, 0);
+        let info = build_model_info(
+            "llamacpp",
+            "llamacpp:gpt-6.1-sol",
+            "gpt-6.1-sol",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
+        assert_eq!(info.model, "llamacpp:gpt-6.1-sol");
+        assert_eq!(info.kind, ChatModelKind::Chat);
+        assert_eq!(
+            info.context_window,
+            matric_inference::DEFAULT_CHAT_CONTEXT_WINDOW
+        );
+        assert!(info.context_window > 0);
+        assert_eq!(info.context_window_source, "default");
+        assert!(info.estimated_available_context < info.context_window);
         assert!(!info.supports_thinking);
         assert_eq!(info.thinking_type, "unknown");
+    }
+
+    #[test]
+    fn test_build_model_info_openai_unknown_model_uses_provider_metadata() {
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "openai",
+            "openai:proxy-model",
+            "proxy-model",
+            &registry,
+            &ContextWindowConfig::default(),
+            Some(272_000),
+        );
+        assert_eq!(info.kind, ChatModelKind::Chat);
+        assert_eq!(info.context_window, 272_000);
+        assert_eq!(info.context_window_source, "provider");
+    }
+
+    #[test]
+    fn test_build_model_info_config_override_wins_over_provider_and_registry() {
+        let registry = ModelRegistry::new();
+        let config =
+            ContextWindowConfig::parse(Some("llamacpp:gpt-6.1-sol=400000,qwen3:8b=12345"), None);
+        let info = build_model_info(
+            "llamacpp",
+            "llamacpp:gpt-6.1-sol",
+            "gpt-6.1-sol",
+            &registry,
+            &config,
+            Some(272_000),
+        );
+        assert_eq!(info.context_window, 400_000);
+        assert_eq!(info.context_window_source, "config");
+
+        let info = build_model_info("ollama", "qwen3:8b", "qwen3:8b", &registry, &config, None);
+        assert_eq!(info.context_window, 12_345);
+        assert_eq!(info.context_window_source, "config");
+    }
+
+    #[test]
+    fn test_build_model_info_registry_beats_default() {
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "ollama",
+            "qwen3:8b",
+            "qwen3:8b",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
+        assert_eq!(info.context_window_source, "registry");
+    }
+
+    #[test]
+    fn test_build_model_info_embedding_is_marked_and_not_defaulted() {
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "llamacpp",
+            "llamacpp:my-embed-model",
+            "my-embed-model",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
+        assert_eq!(info.kind, ChatModelKind::Embedding);
+        assert_eq!(info.context_window, 0);
+        assert_eq!(info.context_window_source, "unknown");
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["kind"], "embedding");
+    }
+
+    #[test]
+    fn test_chat_model_info_serializes_kind_and_legacy_fields() {
+        let registry = ModelRegistry::new();
+        let info = build_model_info(
+            "llamacpp",
+            "gpt-6.1-sol",
+            "gpt-6.1-sol",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["kind"], "chat");
+        assert!(json["context_window"].as_u64().unwrap() > 0);
+        assert_eq!(json["context_window_source"], "default");
+        for legacy in [
+            "model",
+            "estimated_available_context",
+            "max_output_tokens",
+            "supports_thinking",
+            "thinking_type",
+            "speed_tok_s",
+        ] {
+            assert!(json.get(legacy).is_some(), "legacy field {legacy} missing");
+        }
+    }
+
+    #[test]
+    fn test_model_slug_is_bare_only_for_default_provider() {
+        assert_eq!(model_slug("llamacpp", "llamacpp", "m"), "m");
+        assert_eq!(model_slug("openai", "llamacpp", "m"), "openai:m");
+        assert_eq!(
+            model_slug("ollama", "llamacpp", "qwen3:8b"),
+            "ollama:qwen3:8b"
+        );
     }
 
     #[tokio::test]
@@ -1382,7 +1676,14 @@ mod tests {
     #[test]
     fn test_build_model_info_thinking_model() {
         let registry = ModelRegistry::new();
-        let info = build_model_info("deepseek-r1:14b", &registry);
+        let info = build_model_info(
+            "ollama",
+            "deepseek-r1:14b",
+            "deepseek-r1:14b",
+            &registry,
+            &ContextWindowConfig::default(),
+            None,
+        );
         assert!(info.supports_thinking);
         assert_ne!(info.thinking_type, "none");
         assert_ne!(info.thinking_type, "unknown");
@@ -1437,6 +1738,8 @@ mod tests {
             actions: vec![],
             model_info: ChatModelInfo {
                 model: "qwen3:8b".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 40960,
                 estimated_available_context: 40760,
                 max_output_tokens: 4096,
@@ -1492,6 +1795,8 @@ mod tests {
             }],
             model_info: ChatModelInfo {
                 model: "tenant/private-chat-model-secret".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 40960,
                 estimated_available_context: 40760,
                 max_output_tokens: 4096,
@@ -1545,6 +1850,8 @@ mod tests {
             models: vec![
                 ChatModelInfo {
                     model: "tenant/private-chat-model-secret".to_string(),
+                    kind: ChatModelKind::Chat,
+                    context_window_source: "registry".to_string(),
                     context_window: 40960,
                     estimated_available_context: 40760,
                     max_output_tokens: 4096,
@@ -1556,6 +1863,8 @@ mod tests {
                 },
                 ChatModelInfo {
                     model: "tenant/secondary-secret-model".to_string(),
+                    kind: ChatModelKind::Chat,
+                    context_window_source: "registry".to_string(),
                     context_window: 8192,
                     estimated_available_context: 7992,
                     max_output_tokens: 2048,
@@ -1786,6 +2095,8 @@ mod tests {
             actions: vec![],
             model_info: ChatModelInfo {
                 model: "test:latest".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 4096,
                 estimated_available_context: 3896,
                 max_output_tokens: 2048,
@@ -1844,6 +2155,8 @@ mod tests {
             }],
             model_info: ChatModelInfo {
                 model: "test:latest".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -1870,6 +2183,8 @@ mod tests {
             actions: vec![],
             model_info: ChatModelInfo {
                 model: "test:latest".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -1897,6 +2212,8 @@ mod tests {
             actions: vec![],
             model_info: ChatModelInfo {
                 model: "test:latest".to_string(),
+                kind: ChatModelKind::Chat,
+                context_window_source: "registry".to_string(),
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -1924,6 +2241,8 @@ mod tests {
     fn test_chat_model_info_optional_fields_omitted() {
         let info = ChatModelInfo {
             model: "unknown:latest".to_string(),
+            kind: ChatModelKind::Chat,
+            context_window_source: "registry".to_string(),
             context_window: 0,
             estimated_available_context: 0,
             max_output_tokens: 0,
@@ -1947,6 +2266,8 @@ mod tests {
     fn test_chat_model_info_optional_fields_present() {
         let info = ChatModelInfo {
             model: "qwen3:8b".to_string(),
+            kind: ChatModelKind::Chat,
+            context_window_source: "registry".to_string(),
             context_window: 40960,
             estimated_available_context: 40760,
             max_output_tokens: 4096,

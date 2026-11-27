@@ -3089,7 +3089,7 @@ Each message in `conversation_history`:
 **Errors:**
 
 - `400 Bad Request`: Empty input
-- `503 Service Unavailable`: Chat not configured (Ollama unreachable) or all GPU threads busy
+- `503 Service Unavailable`: No chat provider reachable (Ollama unreachable and no other provider configured) or all GPU threads busy
 
 When busy, the 503 response is RFC 9457 problem+json and sets a `Retry-After`
 header (the delay is in the header, not a body field):
@@ -3135,7 +3135,7 @@ GET /api/v1/chat/models
 Authorization: Bearer <ACCESS_TOKEN>
 ```
 
-Returns all installed Ollama models capable of chat (excludes embedding-only models), enriched with metadata from the model registry.
+Returns the models capable of chat: installed Ollama models (excluding embedding-only models) plus the configured generation model of each non-Ollama provider (llama.cpp, OpenAI, OpenRouter).
 
 **Response (200 OK):**
 
@@ -3143,37 +3143,43 @@ Returns all installed Ollama models capable of chat (excludes embedding-only mod
 {
   "models": [
     {
-      "name": "qwen3.5:9b",
+      "model": "qwen3.5:9b",
+      "kind": "chat",
       "context_window": 32768,
+      "context_window_source": "registry",
+      "estimated_available_context": 32268,
       "max_output_tokens": 8192,
       "supports_thinking": true,
       "thinking_type": "explicit_tags",
       "speed_tok_s": 45.0,
       "parameter_size": "9B",
-      "family": "qwen3.5",
-      "size_bytes": 5400000000
+      "family": "qwen3.5"
     },
     {
-      "name": "llama3.2:latest",
-      "context_window": 131072,
-      "max_output_tokens": 4096,
+      "model": "llamacpp:gpt-6.1-sol",
+      "kind": "chat",
+      "context_window": 8192,
+      "context_window_source": "default",
+      "estimated_available_context": 7692,
+      "max_output_tokens": 0,
       "supports_thinking": false,
-      "thinking_type": "none",
+      "thinking_type": "unknown",
       "speed_tok_s": 0.0,
-      "parameter_size": "",
-      "family": "",
-      "size_bytes": 2000000000
+      "family": "llamacpp"
     }
   ],
   "default_model": "qwen3.5:9b"
 }
 ```
 
-Models without a registry profile return zeroed defaults for numeric fields and empty strings for text fields. The `default_model` field indicates which model the server uses when no `model` is specified in chat requests.
+- `kind` is `chat` or `embedding`. Use it, not `context_window == 0`, to tell embedding models apart.
+- `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported metadata (the provider's `/models` response), the static model registry, and finally a conservative default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier (`config`, `provider`, `registry`, `default`, `unknown`).
+- `model` is the slug to send back in chat requests: bare for the default provider, provider-qualified (`ollama:name`, `llamacpp:name`) otherwise.
+- Numeric fields with no known value (`max_output_tokens`, `speed_tok_s`) are `0`. `default_model` is the model the server uses when a chat request names none.
 
 **Errors:**
 
-- `503 Service Unavailable`: Chat not configured (Ollama unreachable)
+- `503 Service Unavailable`: No chat provider reachable (Ollama unreachable and no other provider configured)
 
 **Example:**
 
