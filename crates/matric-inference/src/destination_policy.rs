@@ -135,6 +135,31 @@ impl OutboundDestinationPolicy {
         raw_url: &str,
         source: DestinationSource,
     ) -> Result<ApprovedDestination, DestinationPolicyError> {
+        self.authorize_with_resolver(provider, raw_url, source, |host, port| async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|answers| answers.collect::<Vec<_>>())
+        })
+        .await
+    }
+
+    /// [`Self::authorize`] with an injectable DNS resolver.
+    ///
+    /// The resolver is only consulted for non-IP-literal hosts and receives the
+    /// normalized host and port. Production callers use [`Self::authorize`];
+    /// this seam lets tests change DNS answers between authorizations without
+    /// real DNS.
+    pub async fn authorize_with_resolver<R, Fut>(
+        &self,
+        provider: &str,
+        raw_url: &str,
+        source: DestinationSource,
+        resolver: R,
+    ) -> Result<ApprovedDestination, DestinationPolicyError>
+    where
+        R: FnOnce(String, u16) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<Vec<SocketAddr>>>,
+    {
         let candidate = self.validate(provider, raw_url, source)?;
         let port = candidate
             .url
@@ -144,10 +169,9 @@ impl OutboundDestinationPolicy {
         let resolved = if let Ok(ip) = candidate.host.parse::<IpAddr>() {
             vec![SocketAddr::new(ip, port)]
         } else {
-            tokio::net::lookup_host((candidate.host.as_str(), port))
+            resolver(candidate.host.clone(), port)
                 .await
                 .map_err(|_| DestinationPolicyError::ResolutionFailed)?
-                .collect::<Vec<_>>()
         };
         self.approve_resolved(candidate, resolved)
     }

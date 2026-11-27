@@ -1370,6 +1370,8 @@ struct AppState {
         Arc<matric_inference::destination_policy::OutboundDestinationPolicy>,
     /// Bounded shared provider-health state for hosted stored inference (#1099).
     inference_breakers: Option<Arc<InferenceCircuitBreakerRegistry>>,
+    /// Shared cache of provider model metadata for the chat model list (#1347).
+    chat_model_catalog: Arc<matric_inference::chat_catalog::ProviderModelCatalog>,
     /// Signed-release OIDC verifier and active-tenant lookup boundary.
     #[cfg(feature = "hosted-auth")]
     hosted_auth: Option<Arc<dyn HostedAuthenticator>>,
@@ -5202,6 +5204,9 @@ async fn main() -> anyhow::Result<()> {
         oidc_issuer,
         inference_destination_policy,
         inference_breakers,
+        chat_model_catalog: Arc::new(
+            matric_inference::chat_catalog::ProviderModelCatalog::default(),
+        ),
         #[cfg(feature = "hosted-auth")]
         hosted_auth,
         call_recording_require_confirmation: security_config.call_recording_require_confirmation,
@@ -74413,6 +74418,9 @@ not-json
                     .expect("valid test destination policy"),
             ),
             inference_breakers: None,
+            chat_model_catalog: Arc::new(
+                matric_inference::chat_catalog::ProviderModelCatalog::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -81440,6 +81448,9 @@ not-json
                     .expect("valid test destination policy"),
             ),
             inference_breakers: None,
+            chat_model_catalog: Arc::new(
+                matric_inference::chat_catalog::ProviderModelCatalog::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -83303,6 +83314,9 @@ not-json
                     .expect("valid test destination policy"),
             ),
             inference_breakers: None,
+            chat_model_catalog: Arc::new(
+                matric_inference::chat_catalog::ProviderModelCatalog::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -83670,6 +83684,9 @@ not-json
                     .expect("valid test destination policy"),
             ),
             inference_breakers: None,
+            chat_model_catalog: Arc::new(
+                matric_inference::chat_catalog::ProviderModelCatalog::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]

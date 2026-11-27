@@ -34,6 +34,7 @@
 //! ```
 
 pub mod capabilities;
+pub mod chat_catalog;
 pub mod chat_context;
 pub mod circuit_breaker;
 pub mod config;

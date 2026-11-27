@@ -25,9 +25,9 @@ use matric_api::services::ChatStreamStore;
 use matric_core::GenerationBackend;
 
 use crate::{ApiError, AppState};
+use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
-    fetch_openai_compatible_models, is_embedding_only, ContextWindowConfig, ModelRole,
-    ProviderContextReport,
+    is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
 use matric_inference::discovery::ModelDiscovery;
 use matric_inference::profiles::ModelRegistry;
@@ -43,6 +43,9 @@ const CHAT_MODEL_DISCOVERY_FAILURE_DETAIL: &str =
     "Chat model discovery failed. Check server logs for diagnostics.";
 const CHAT_MODEL_UNAVAILABLE_MESSAGE: &str = "Requested chat model is not available.";
 const CHAT_MODEL_UNSUPPORTED_MESSAGE: &str = "Requested model cannot be used for chat.";
+/// Deadline for Ollama model discovery on the chat list, so an unused or hung
+/// Ollama endpoint cannot hold back the other providers' entries.
+const OLLAMA_LIST_TIMEOUT: Duration = Duration::from_secs(3);
 
 // =============================================================================
 // REQUEST / RESPONSE TYPES
@@ -1256,23 +1259,6 @@ impl std::fmt::Debug for ListChatModelsResponse {
     )
 )]
 pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoResponse {
-    let ollama_base_url = std::env::var("OLLAMA_BASE")
-        .or_else(|_| std::env::var("OLLAMA_URL"))
-        .unwrap_or_else(|_| matric_core::defaults::OLLAMA_URL.to_string());
-
-    let discovery = ModelDiscovery::new(&ollama_base_url);
-    let discovered = match discovery.discover_models().await {
-        Ok(result) => Some(result),
-        Err(e) => {
-            let diagnostic = e.to_string();
-            warn!(
-                error_len = diagnostic.chars().count(),
-                "Failed to discover chat models"
-            );
-            None
-        }
-    };
-
     let registry = ModelRegistry::new();
     let config = ContextWindowConfig::from_env();
     let provider_registry = state.provider_registry();
@@ -1287,6 +1273,49 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
             std::env::var("OLLAMA_GEN_MODEL")
                 .unwrap_or_else(|_| matric_core::defaults::GEN_MODEL.to_string())
         });
+
+    // Configured generation models of non-Ollama providers.
+    let mut provider_models = Vec::new();
+    for id in provider_registry.provider_ids() {
+        if id == "ollama" {
+            continue;
+        }
+        let Some(provider) = provider_registry.get_provider(id) else {
+            continue;
+        };
+        if !provider
+            .capabilities
+            .contains(&matric_inference::ProviderCapability::Generation)
+        {
+            continue;
+        }
+        let model = if provider.id == default_provider {
+            default_model.clone()
+        } else {
+            match configured_generation_model(&provider.id) {
+                Some(m) => m,
+                None => continue,
+            }
+        };
+        provider_models.push((provider.id.clone(), model));
+    }
+
+    // Ollama discovery and every provider's metadata lookup run concurrently and
+    // each is bounded, so a hung Ollama endpoint cannot hold back the other
+    // providers' entries beyond its own deadline, and cached metadata makes the
+    // provider side effectively free on warm calls.
+    let discovery = discover_ollama_models(&provider_registry);
+    let provider_infos = futures::future::join_all(provider_models.iter().map(|(id, model)| {
+        resolved_model_info(
+            &state,
+            &config,
+            id,
+            &default_provider,
+            model,
+            ModelRole::Generation,
+        )
+    }));
+    let (discovered, provider_infos) = tokio::join!(discovery, provider_infos);
 
     let mut models: Vec<ChatModelInfo> = Vec::new();
 
@@ -1317,74 +1346,13 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
         }
     }
 
-    // Configured generation models of non-Ollama providers. The provider's
-    // OpenAI-compatible `/models` list is consulted only for context metadata
-    // (and skipped when an operator override already decides the window).
-    let client = reqwest::Client::new();
-    let mut provider_models = Vec::new();
-    for id in provider_registry.provider_ids() {
-        if id == "ollama" {
-            continue;
-        }
-        let Some(provider) = provider_registry.get_provider(id) else {
-            continue;
-        };
-        if !provider
-            .capabilities
-            .contains(&matric_inference::ProviderCapability::Generation)
-        {
-            continue;
-        }
-        let model = if provider.id == default_provider {
-            default_model.clone()
-        } else {
-            match configured_generation_model(&provider.id) {
-                Some(m) => m,
-                None => continue,
-            }
-        };
-        provider_models.push((provider.clone(), model));
-    }
-
-    let fetched = futures::future::join_all(provider_models.iter().map(|(provider, model)| {
-        let client = &client;
-        let config = &config;
-        async move {
-            if config.override_for(&provider.id, model).is_some() {
-                return None;
-            }
-            fetch_openai_compatible_models(client, &provider.base_url, provider.api_key.as_deref())
-                .await
-        }
-    }))
-    .await;
-
-    for ((provider, model), listing) in provider_models.iter().zip(fetched) {
-        let reported = listing
-            .as_ref()
-            .and_then(|l| l.iter().find(|e| &e.id == model))
-            .map(|e| e.context)
-            .unwrap_or_default();
-        let slug = model_slug(&provider.id, &default_provider, model);
-        if models.iter().any(|m| m.model == slug) {
-            continue;
-        }
-        // The model is configured as this provider's generation model, which
-        // is an explicit role: the name heuristic is not consulted.
-        let mut info = build_model_info(
-            &provider.id,
-            &slug,
-            model,
-            &registry,
-            &config,
-            reported,
-            ModelRole::Generation,
-        );
-        if info.kind == ChatModelKind::Embedding {
+    for ((provider_id, _), mut info) in provider_models.iter().zip(provider_infos) {
+        // Embedding-only models are excluded for every provider.
+        if info.kind == ChatModelKind::Embedding || models.iter().any(|m| m.model == info.model) {
             continue;
         }
         if info.family.is_none() {
-            info.family = Some(provider.id.clone());
+            info.family = Some(provider_id.clone());
         }
         models.push(info);
     }
@@ -1407,6 +1375,116 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
         Json(serde_json::to_value(response).unwrap()),
     )
         .into_response()
+}
+
+/// Base URL of the registered Ollama provider, falling back to the environment
+/// chain used when the registry was built.
+fn ollama_base_url(registry: &matric_inference::ProviderRegistry) -> String {
+    registry
+        .get_provider("ollama")
+        .map(|p| p.base_url.clone())
+        .unwrap_or_else(|| {
+            std::env::var("OLLAMA_BASE")
+                .or_else(|_| std::env::var("OLLAMA_URL"))
+                .unwrap_or_else(|_| matric_core::defaults::OLLAMA_URL.to_string())
+        })
+}
+
+/// Discover installed Ollama models within [`OLLAMA_LIST_TIMEOUT`]. A failure or
+/// timeout is `None`; the caller still lists the other providers.
+async fn discover_ollama_models(
+    registry: &matric_inference::ProviderRegistry,
+) -> Option<matric_inference::discovery::DiscoveryResult> {
+    let discovery = ModelDiscovery::new(ollama_base_url(registry));
+    match tokio::time::timeout(OLLAMA_LIST_TIMEOUT, discovery.discover_models()).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(e)) => {
+            let diagnostic = e.to_string();
+            warn!(
+                error_len = diagnostic.chars().count(),
+                "Failed to discover chat models"
+            );
+            None
+        }
+        Err(_) => {
+            warn!("Chat model discovery timed out");
+            None
+        }
+    }
+}
+
+/// Provider-reported context for `model`, via the shared catalog.
+///
+/// Skipped (default report) when an operator override already decides the
+/// window. Each catalog refresh re-authorizes the registered destination through
+/// `state.inference_destination_policy` and uses a policy-approved client; any
+/// failure yields the default report so the resolver falls through to the
+/// registry and default tiers.
+async fn provider_reported_context(
+    state: &AppState,
+    config: &ContextWindowConfig,
+    provider: &matric_inference::provider::ProviderConfig,
+    model: &str,
+) -> ProviderContextReport {
+    if config.override_for(&provider.id, model).is_some() {
+        return ProviderContextReport::default();
+    }
+    let key = CatalogKey::new(
+        &provider.id,
+        &provider.base_url,
+        provider.api_key.as_deref(),
+    );
+    let fetcher = policy_fetcher(
+        state.inference_destination_policy.clone(),
+        provider.id.clone(),
+        provider.base_url.clone(),
+        provider.api_key.clone(),
+    );
+    state
+        .chat_model_catalog
+        .lookup(&key, fetcher)
+        .await
+        .and_then(|snapshot| {
+            snapshot
+                .models
+                .iter()
+                .find(|entry| entry.id == model)
+                .map(|entry| entry.context)
+        })
+        .unwrap_or_default()
+}
+
+/// Canonical [`ChatModelInfo`] for `model` on `provider_id`.
+///
+/// The single construction path shared by `GET /chat/models` and the chat POST
+/// response, so both report the same identity (`model_slug`) and the same
+/// resolved metadata for the same selection.
+async fn resolved_model_info(
+    state: &AppState,
+    config: &ContextWindowConfig,
+    provider_id: &str,
+    default_provider: &str,
+    model: &str,
+    role: ModelRole,
+) -> ChatModelInfo {
+    let slug = model_slug(provider_id, default_provider, model);
+    let reported = if provider_id == "ollama" {
+        ProviderContextReport::default()
+    } else {
+        match state.provider_registry().get_provider(provider_id) {
+            Some(provider) => provider_reported_context(state, config, provider, model).await,
+            None => ProviderContextReport::default(),
+        }
+    };
+    build_model_info(
+        provider_id,
+        &slug,
+        model,
+        &ModelRegistry::new(),
+        config,
+        reported,
+        role,
+    )
 }
 
 // =============================================================================
@@ -2976,3 +3054,7 @@ mod tests {
         assert_eq!(restored.event, "delta");
     }
 }
+
+#[cfg(test)]
+#[path = "chat_endpoint_tests.rs"]
+mod endpoint_tests;

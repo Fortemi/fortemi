@@ -310,6 +310,9 @@ impl fmt::Debug for CloudComparisonNote {
     }
 }
 
+/// Default total deadline for one Ollama discovery request.
+pub const DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Model discovery service.
 pub struct ModelDiscovery {
     /// Ollama base URL.
@@ -321,9 +324,19 @@ pub struct ModelDiscovery {
 impl ModelDiscovery {
     /// Create a new discovery service.
     pub fn new(ollama_url: impl Into<String>) -> Self {
+        Self::with_timeout(ollama_url, DISCOVERY_TIMEOUT)
+    }
+
+    /// Create a discovery service whose requests (connect through body) are
+    /// bounded by `timeout`, so an endpoint that accepts a connection and never
+    /// answers cannot hang the caller.
+    pub fn with_timeout(ollama_url: impl Into<String>, timeout: std::time::Duration) -> Self {
         Self {
             ollama_url: ollama_url.into(),
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .timeout(timeout)
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -756,6 +769,27 @@ mod tests {
             has_known_capabilities: caps.is_some(),
             capabilities: caps,
         }
+    }
+
+    #[tokio::test]
+    async fn discovery_has_an_explicit_deadline_against_a_hung_endpoint() {
+        use tokio::io::AsyncReadExt;
+        // Accepts the connection, reads the request, never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        let discovery = ModelDiscovery::with_timeout(
+            format!("http://{addr}"),
+            std::time::Duration::from_millis(200),
+        );
+        let started = std::time::Instant::now();
+        assert!(discovery.discover_models().await.is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]
