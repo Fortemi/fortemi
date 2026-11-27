@@ -358,41 +358,12 @@ pub async fn chat_handler(
     };
 
     // 4. Resolve model — use requested model or fall back to server default
-    let requested_model = req.model.as_deref();
-    let chat_backend: Arc<dyn GenerationBackend> = if let Some(model_slug) = requested_model {
-        let registry = state.provider_registry();
-        if registry.parse_slug(model_slug).provider_id == "ollama" {
-            if let Err(err_response) = validate_chat_model(model_slug, &state).await {
-                return err_response;
-            }
-        }
-        match registry.resolve_generation_boxed(model_slug) {
-            Ok(backend) => Arc::from(backend),
-            Err(_) => {
-                return ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string())
-                    .into_response()
-            }
-        }
-    } else {
-        backend.clone()
+    let target = match resolve_chat_target(&state, req.model.as_deref(), &backend).await {
+        Ok(target) => target,
+        Err(err_response) => return err_response,
     };
-
-    // 5. Look up model profile for metadata
-    let registry = ModelRegistry::new();
+    let chat_backend = target.backend.clone();
     let model_name = chat_backend.model_name();
-    let provider_id = match requested_model {
-        Some(slug) => state.provider_registry().parse_slug(slug).provider_id,
-        None => state.provider_registry().default_provider().to_string(),
-    };
-    let model_info = build_model_info(
-        &provider_id,
-        model_name,
-        model_name,
-        &registry,
-        &ContextWindowConfig::from_env(),
-        ProviderContextReport::default(),
-        ModelRole::Unspecified,
-    );
 
     // 6. Build conversation messages
     let mut prompt = String::new();
@@ -425,6 +396,19 @@ pub async fn chat_handler(
                 response_len = content.len(),
                 "Chat response generated"
             );
+
+            // Same canonical identity and shared resolved metadata as
+            // GET /chat/models for this selection (F6).
+            let default_provider = state.provider_registry().default_provider().to_string();
+            let model_info = resolved_model_info(
+                &state,
+                &ContextWindowConfig::from_env(),
+                &target.provider_id,
+                &default_provider,
+                &target.model,
+                target.role,
+            )
+            .await;
 
             let response = ChatResponse {
                 messages: vec![ChatMessage {
@@ -464,18 +448,81 @@ pub async fn chat_handler(
 // MODEL VALIDATION
 // =============================================================================
 
-/// Validate that the requested model slug is installed on Ollama and is a
-/// language-capable model (not embedding-only or vision-only).
+/// A resolved chat request target.
+struct ChatTarget {
+    /// Backend that will serve the request.
+    backend: Arc<dyn GenerationBackend>,
+    /// Provider the (possibly qualified) slug routes to.
+    provider_id: String,
+    /// Bare model name as the provider knows it (the parsed slug's model).
+    model: String,
+    /// Explicit role knowledge used to classify `kind` in `model_info`.
+    role: ModelRole,
+}
+
+/// Resolve the chat model for both POST endpoints.
+///
+/// The slug is parsed exactly once with the registry's provider-aware parser.
+/// Validation runs against the chosen provider's catalog using the *parsed*
+/// bare model name (so `ollama:qwen3:8b` matches Ollama's `qwen3:8b`), while the
+/// original qualified slug is what routes the backend. Only Ollama has an
+/// authoritative installed-model catalog; other providers' models are checked
+/// by the provider on use.
+#[allow(clippy::result_large_err)]
+async fn resolve_chat_target(
+    state: &AppState,
+    requested: Option<&str>,
+    default_backend: &Arc<dyn GenerationBackend>,
+) -> Result<ChatTarget, Response> {
+    let registry = state.provider_registry();
+    let Some(slug) = requested else {
+        return Ok(ChatTarget {
+            backend: default_backend.clone(),
+            provider_id: registry.default_provider().to_string(),
+            model: default_backend.model_name().to_string(),
+            role: ModelRole::Generation,
+        });
+    };
+
+    let parsed = registry.parse_slug(slug);
+    let mut role = if (parsed.provider_id == registry.default_provider()
+        && parsed.model == default_backend.model_name())
+        || configured_generation_model(&parsed.provider_id).as_deref()
+            == Some(parsed.model.as_str())
+    {
+        ModelRole::Generation
+    } else {
+        ModelRole::Unspecified
+    };
+    if parsed.provider_id == "ollama" {
+        role = validate_chat_model(&parsed.model, state, role).await?;
+    }
+    let backend: Arc<dyn GenerationBackend> = match registry.resolve_generation_boxed(slug) {
+        Ok(backend) => Arc::from(backend),
+        Err(_) => {
+            return Err(
+                ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response(),
+            )
+        }
+    };
+    Ok(ChatTarget {
+        backend,
+        provider_id: parsed.provider_id,
+        model: parsed.model,
+        role,
+    })
+}
+
+/// Validate that `model` (the parsed bare name, never the qualified slug) is
+/// installed on Ollama and is not embedding-only. Returns the model's role:
+/// the discovered capability when known, otherwise `fallback`.
 #[allow(clippy::result_large_err)]
 async fn validate_chat_model(
-    model_slug: &str,
-    _state: &AppState,
-) -> Result<(), axum::response::Response> {
-    let ollama_base_url = std::env::var("OLLAMA_BASE")
-        .or_else(|_| std::env::var("OLLAMA_URL"))
-        .unwrap_or_else(|_| matric_core::defaults::OLLAMA_URL.to_string());
-
-    let discovery = ModelDiscovery::new(&ollama_base_url);
+    model: &str,
+    state: &AppState,
+    fallback: ModelRole,
+) -> Result<ModelRole, axum::response::Response> {
+    let discovery = ModelDiscovery::new(ollama_base_url(&state.provider_registry()));
     let models = match discovery.discover_models().await {
         Ok(result) => result,
         Err(e) => {
@@ -485,33 +532,28 @@ async fn validate_chat_model(
                 "Failed to discover models for chat validation"
             );
             // If discovery fails, allow the request through — Ollama will reject if invalid
-            return Ok(());
+            return Ok(fallback);
         }
     };
 
     // Check model is installed
-    let found = models.models.iter().any(|m| m.name == model_slug);
-    if !found {
+    let Some(found) = models.models.iter().find(|m| m.name == model) else {
         return Err(
             ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response(),
         );
-    }
+    };
 
     // Check it's not an embedding-only model
-    let is_embed_only = models
-        .models
-        .iter()
-        .find(|m| m.name == model_slug)
-        .map(|m| m.is_likely_embedding())
-        .unwrap_or(false);
-
-    if is_embed_only {
+    if found.is_likely_embedding() {
         return Err(
             ApiError::BadRequest(CHAT_MODEL_UNSUPPORTED_MESSAGE.to_string()).into_response(),
         );
     }
 
-    Ok(())
+    Ok(match found.role() {
+        ModelRole::Unspecified => fallback,
+        explicit => explicit,
+    })
 }
 
 /// Build ChatModelInfo for `model_name` served by `provider_id`.
@@ -1119,24 +1161,11 @@ pub async fn chat_stream_handler(
     };
 
     // 4. Resolve model — requested or server default.
-    let requested_model = req.model.as_deref();
-    let chat_backend: Arc<dyn GenerationBackend> = if let Some(model_slug) = requested_model {
-        let registry = state.provider_registry();
-        if registry.parse_slug(model_slug).provider_id == "ollama" {
-            if let Err(err_response) = validate_chat_model(model_slug, &state).await {
-                return err_response;
-            }
-        }
-        match registry.resolve_generation_boxed(model_slug) {
-            Ok(backend) => Arc::from(backend),
-            Err(_) => {
-                return ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string())
-                    .into_response()
-            }
-        }
-    } else {
-        backend.clone()
+    let target = match resolve_chat_target(&state, req.model.as_deref(), &backend).await {
+        Ok(target) => target,
+        Err(err_response) => return err_response,
     };
+    let chat_backend = target.backend;
     let model_name = chat_backend.model_name().to_string();
 
     // 5. Build conversation messages (same shape as chat_handler).

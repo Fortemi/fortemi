@@ -403,3 +403,209 @@ async fn list_is_200_when_only_ollama_is_down_and_a_provider_is_configured() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(entry(&body, "m")["context_window_source"], "default");
 }
+
+// ---------------------------------------------------------------------------
+// F2: qualified slugs advertised by GET work on both POST endpoints
+// ---------------------------------------------------------------------------
+
+fn chat_request(model: Option<&str>) -> ChatRequest {
+    ChatRequest {
+        input: "hello".to_string(),
+        model: model.map(str::to_string),
+        context: None,
+    }
+}
+
+async fn sync_post(state: &AppState, model: Option<&str>) -> (StatusCode, serde_json::Value) {
+    body_json(
+        chat_handler(State(state.clone()), Json(chat_request(model)))
+            .await
+            .into_response(),
+    )
+    .await
+}
+
+async fn stream_post(state: &AppState, model: Option<&str>) -> StatusCode {
+    chat_stream_handler(
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(chat_request(model)),
+    )
+    .await
+    .status()
+}
+
+async fn target_status(state: &AppState, slug: &str) -> Result<(String, String), StatusCode> {
+    let backend = state.generation_backend().unwrap();
+    match resolve_chat_target(state, Some(slug), &backend).await {
+        Ok(target) => Ok((target.provider_id, target.model)),
+        Err(response) => Err(response.status()),
+    }
+}
+
+/// Default provider llama.cpp (non-Ollama), Ollama with an installed model, and
+/// a non-default OpenAI provider. Returns the state and the OpenAI model name.
+async fn matrix_state() -> (AppState, String) {
+    let (ollama, _) = ollama_mock(vec!["qwen3:8b", "nomic-embed-text"]).await;
+    let (llama, _) = openai_mock(vec![("proxy-model", 131_072)]).await;
+    let openai_model = configured_generation_model("openai").unwrap();
+    let openai_models: Vec<(&'static str, usize)> =
+        vec![(Box::leak(openai_model.clone().into_boxed_str()), 272_000)];
+    let (openai, _) = openai_mock(openai_models).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+            provider("openai", format!("http://{openai}/v1"), Some("k"), false),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    (state, openai_model)
+}
+
+#[tokio::test]
+async fn qualified_ollama_slug_validates_the_parsed_model_with_a_non_ollama_default() {
+    let (state, _) = matrix_state().await;
+
+    // The slug GET advertises for a non-default Ollama model resolves.
+    assert_eq!(
+        target_status(&state, "ollama:qwen3:8b").await,
+        Ok(("ollama".to_string(), "qwen3:8b".to_string()))
+    );
+    // A bare name routes to the default (non-Ollama) provider, unvalidated
+    // against Ollama's catalog.
+    assert_eq!(
+        target_status(&state, "qwen3:8b").await,
+        Ok(("llamacpp".to_string(), "qwen3:8b".to_string()))
+    );
+    // Not installed / embedding-only are still rejected, by parsed name.
+    assert_eq!(
+        target_status(&state, "ollama:not-installed").await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+    assert_eq!(
+        target_status(&state, "ollama:nomic-embed-text").await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn ollama_default_provider_still_validates_bare_names() {
+    let (ollama, _) = ollama_mock(vec!["qwen3:8b", "nomic-embed-text"]).await;
+    let mut ollama_cfg = provider("ollama", format!("http://{ollama}"), None, true);
+    ollama_cfg.capabilities = vec![ProviderCapability::Generation];
+    let state = state_with(vec![ollama_cfg], "ollama", "qwen3:8b").await;
+    assert_eq!(
+        target_status(&state, "qwen3:8b").await,
+        Ok(("ollama".to_string(), "qwen3:8b".to_string()))
+    );
+    assert_eq!(
+        target_status(&state, "ollama:qwen3:8b").await,
+        Ok(("ollama".to_string(), "qwen3:8b".to_string()))
+    );
+    assert_eq!(
+        target_status(&state, "ghost:1b").await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+}
+
+#[tokio::test]
+async fn every_advertised_slug_is_accepted_by_sync_and_stream_post() {
+    let (state, openai_model) = matrix_state().await;
+    let (status, listed) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    let slugs: Vec<String> = listed["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["model"].as_str().unwrap().to_string())
+        .collect();
+    for expected in [
+        "proxy-model".to_string(),
+        "ollama:qwen3:8b".to_string(),
+        format!("openai:{openai_model}"),
+    ] {
+        assert!(
+            slugs.contains(&expected),
+            "{expected} missing from {slugs:?}"
+        );
+    }
+    assert!(!slugs.iter().any(|s| s.contains("nomic")));
+
+    for slug in &slugs {
+        // Routing/validation accepts every advertised slug.
+        assert!(
+            target_status(&state, slug).await.is_ok(),
+            "{slug} rejected by validation"
+        );
+        // Generation is mocked only for the OpenAI-compatible providers; the
+        // Ollama backend would use the process environment, so it is covered at
+        // the resolution level above rather than by a live POST.
+        if slug.starts_with("ollama:") {
+            continue;
+        }
+        let (post_status, body) = sync_post(&state, Some(slug)).await;
+        assert_eq!(post_status, StatusCode::OK, "sync POST {slug}: {body}");
+        assert_eq!(
+            stream_post(&state, Some(slug)).await,
+            StatusCode::OK,
+            "stream POST {slug}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// F6: GET and POST agree on identity and metadata for the same selection
+// ---------------------------------------------------------------------------
+
+fn identity(info: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "model": info["model"],
+        "kind": info["kind"],
+        "context_window": info["context_window"],
+        "context_window_source": info["context_window_source"],
+        "estimated_available_context": info["estimated_available_context"],
+    })
+}
+
+#[tokio::test]
+async fn get_and_post_report_the_same_model_info_for_a_non_default_provider_model() {
+    let (state, openai_model) = matrix_state().await;
+    let slug = format!("openai:{openai_model}");
+
+    let (_, listed) = list(&state).await;
+    let get_info = entry(&listed, &slug).clone();
+    assert_eq!(get_info["context_window"], 272_000);
+    assert_eq!(get_info["context_window_source"], "provider");
+
+    let (status, posted) = sync_post(&state, Some(&slug)).await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    let post_info = &posted["model_info"];
+    assert_eq!(post_info["model"], slug, "qualified identity preserved");
+    assert_eq!(identity(post_info), identity(&get_info));
+}
+
+#[tokio::test]
+async fn get_and_post_agree_for_default_provider_model_and_unknown_model() {
+    let (state, _) = matrix_state().await;
+    let (_, listed) = list(&state).await;
+
+    // Default model: bare slug on both, same provider metadata.
+    let (status, posted) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        identity(&posted["model_info"]),
+        identity(entry(&listed, "proxy-model"))
+    );
+    assert_eq!(posted["model_info"]["context_window"], 131_072);
+
+    // A selected non-default model the provider does not list: both fall back
+    // to the same default tier under the same qualified identity.
+    let (status, posted) = sync_post(&state, Some("openai:unlisted-model")).await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(posted["model_info"]["model"], "openai:unlisted-model");
+    assert_eq!(posted["model_info"]["context_window_source"], "default");
+    assert!(posted["model_info"]["context_window"].as_u64().unwrap() > 0);
+}
