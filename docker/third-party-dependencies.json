@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "policy_issue": 990,
-  "reviewed_at": "2026-10-28",
+  "reviewed_at": "2026-11-28",
   "related_package_lock_manifests": [
     {
       "path": "docker/python-sidecar-locks.json",
@@ -27,7 +27,7 @@
         "Dockerfile.bundle",
         "build/Dockerfile.kms-qualification"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild all affected Fortemi images.",
       "mirror_policy": "Mirror the exact tag and multi-architecture digest; builds must retain @sha256 verification."
@@ -48,7 +48,7 @@
         "Dockerfile",
         "build/Dockerfile.kms-qualification"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild the API image.",
       "mirror_policy": "Mirror the exact tag and multi-architecture digest; builds must retain @sha256 verification."
@@ -70,7 +70,7 @@
         "Dockerfile.bundle",
         "build/Dockerfile.testdb"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest after verifying PostgreSQL data-directory compatibility.",
       "mirror_policy": "Mirror the multi-architecture manifest and preserve the reviewed digest in build inputs."
@@ -92,7 +92,7 @@
         "Dockerfile.mcp",
         "build/Dockerfile.builder"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed Node image digest and rebuild bundle/builder images.",
       "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
@@ -113,7 +113,7 @@
       "surfaces": [
         "build/Dockerfile.builder"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior builder digest and rebuild the internal builder image.",
       "mirror_policy": "Internal registry mirrors must preserve the reviewed upstream digest in provenance."
@@ -135,7 +135,7 @@
         "build/gliner/Dockerfile",
         "build/pyannote/Dockerfile"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild both sidecar image families.",
       "mirror_policy": "Mirror the multi-architecture digest and retain it in each sidecar Dockerfile."
@@ -155,7 +155,7 @@
       "surfaces": [
         "docker-compose.bundle.yml"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest; Redis cache data may be discarded and rebuilt.",
       "mirror_policy": "Set FORTEMI_REDIS_IMAGE to a mirrored tag@sha256 reference with the same reviewed content."
@@ -177,7 +177,7 @@
         "docker-compose.bundle.yml",
         "docker-compose.whisper.yml"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest and retain the model cache; verify CUDA compatibility before update.",
       "mirror_policy": "Set FORTEMI_SPEACHES_CUDA_IMAGE to a complete mirrored tag@sha256 reference."
@@ -197,7 +197,7 @@
       "surfaces": [
         "docker-compose.bundle.yml"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest and retain the model cache.",
       "mirror_policy": "Set FORTEMI_SPEACHES_CPU_IMAGE to a complete mirrored tag@sha256 reference."
@@ -218,7 +218,7 @@
       "surfaces": [
         "docker-compose.workstation.yml"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest; preserve the host model directory.",
       "mirror_policy": "Set FORTEMI_WORKSTATION_OLLAMA_IMAGE to a complete approved tag@sha256 reference."
@@ -239,7 +239,7 @@
       "surfaces": [
         "docker-compose.llamacpp.yml"
       ],
-      "reviewed_at": "2026-10-28",
+      "reviewed_at": "2026-11-28",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest while preserving the operator model directory.",
       "mirror_policy": "Set FORTEMI_LLAMACPP_IMAGE to a complete approved mirror tag@sha256 reference."

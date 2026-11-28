@@ -373,3 +373,31 @@ its own compatibility validation; moving to 26.7.5 is tracked as follow-up work.
 This renews the inventory review; it does not claim current vulnerability freedom,
 upstream signatures, or fresh runtime acceptance. Review cadence and failure policy
 remain unchanged.
+
+## Retained image review 2026-11-28
+
+The eleven image entries last reviewed on October 28 were reviewed again against
+their recorded origin, privilege boundary, live source surfaces, mirror and rollback
+policy. Their registry manifests were fetched read-only from Docker Hub or GHCR by
+digest and by tag; every raw SHA-256 matched its existing immutable pin. The public
+manifests and value-free receipt are retained in
+`docs/evidence/container-dependency-review-20261128/`. No layers were downloaded or
+executed, and no mutable tags or running services were changed. The Keycloak entry
+and package-feed review dates retain their own existing reviews.
+
+Four mutable tags still resolve to their pinned digests: `rust:1.92.0-slim-bookworm`,
+`rust:1.92-bookworm`, and the two `speaches` tags. Seven mutable tags now resolve
+elsewhere, so they no longer identify the pinned digest and the `@sha256` references
+keep each pin exact: `debian:bookworm-slim` (`sha256:e67eeead...`),
+`pgvector/pgvector:pg18` (`sha256:38681dc6...`), `node:22-bookworm-slim`
+(`sha256:be979e55...`), `python:3.12-slim` (`sha256:5b5fe805...`), `redis:7-alpine`
+(`sha256:7f7d30b7...`), `ollama/ollama:latest` (`sha256:7e8c7ba3...`), and
+`ghcr.io/ggml-org/llama.cpp:server` (`sha256:472fde76...`). Moving any pin to its
+newer upstream build is separate work that requires its own compatibility validation.
+
+The disposition retains these exact revisions for their current declared roles.
+This renews the inventory review; it does not claim current vulnerability freedom,
+upstream signatures, fresh runtime acceptance, or suitability for a broader privilege
+boundary. Existing dependency audits, runtime package freshness, release validation,
+and signed publication remain required. Review cadence and failure policy remain
+unchanged. Any version/digest update requires its own compatibility validation.
