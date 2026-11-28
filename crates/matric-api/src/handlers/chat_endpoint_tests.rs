@@ -863,6 +863,113 @@ async fn no_model_sync_post_uses_cached_metadata_when_warm_and_never_awaits_a_re
 }
 
 // ---------------------------------------------------------------------------
+// W46-1: the generation permit is released before response metadata I/O
+// ---------------------------------------------------------------------------
+
+/// OpenAI-compatible mock whose `/v1/models` answers only once `gate` is given
+/// a permit (a paused cold metadata fetch) while generation stays responsive.
+async fn openai_mock_with_gated_models(gate: Arc<tokio::sync::Semaphore>) -> (SocketAddr, MockLog) {
+    let log = MockLog::default();
+    let models_log = log.clone();
+    let chat_log = log.clone();
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(move || {
+                let log = models_log.clone();
+                let gate = gate.clone();
+                async move {
+                    log.models_hits.fetch_add(1, Ordering::SeqCst);
+                    gate.acquire().await.unwrap().forget();
+                    Json(serde_json::json!({
+                        "data": [{"id": "gated-model", "context_length": 4096}]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let log = chat_log.clone();
+                async move {
+                    log.chat_hits.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+    (serve(router).await, log)
+}
+
+#[tokio::test]
+async fn sync_post_releases_the_generation_permit_before_awaiting_response_metadata() {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (addr, log) = openai_mock_with_gated_models(gate.clone()).await;
+    let mut state = state_with(
+        vec![provider(
+            "llamacpp",
+            format!("http://{addr}/v1"),
+            None,
+            true,
+        )],
+        "llamacpp",
+        "gated-model",
+    )
+    .await;
+    state.chat_semaphore = Some(Arc::new(tokio::sync::Semaphore::new(1)));
+    let permits = state.chat_semaphore.clone().unwrap();
+
+    // First request: generation completes, then its response metadata blocks
+    // on the paused cold `/models` fetch (bounded by the catalog cold wait).
+    let first_state = state.clone();
+    let first = tokio::spawn(async move { sync_post(&first_state, None).await });
+    wait_for_hits(&log.models_hits, 1).await;
+    assert_eq!(log.models_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+    assert!(
+        !first.is_finished(),
+        "first handler must still be awaiting metadata"
+    );
+    assert_eq!(
+        permits.available_permits(),
+        1,
+        "the permit must be released before response metadata I/O"
+    );
+
+    // Second request: generation starts (no capacity 503) while the first is
+    // still pending on metadata.
+    let second_state = state.clone();
+    let second = tokio::spawn(async move { sync_post(&second_state, None).await });
+    wait_for_hits(&log.chat_hits, 2).await;
+    assert_eq!(
+        log.chat_hits.load(Ordering::SeqCst),
+        2,
+        "second request must begin generation, not be shed with 503"
+    );
+    assert!(!first.is_finished(), "first is still paused on metadata");
+
+    // Release the metadata gate and finish both responses.
+    gate.add_permits(16);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("first completes")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = tokio::time::timeout(Duration::from_secs(5), second)
+        .await
+        .expect("second completes")
+        .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(permits.available_permits(), 1);
+}
+
+// ---------------------------------------------------------------------------
 // R1: configured Ollama generation alias named like an embedder
 // ---------------------------------------------------------------------------
 

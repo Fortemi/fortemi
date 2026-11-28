@@ -272,6 +272,7 @@ impl OllamaDiscoveryCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::DiscoveredModel;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn cfg() -> CatalogConfig {
@@ -289,9 +290,21 @@ mod tests {
         CatalogKey::new("ollama", "http://ollama.test:11434/", None)
     }
 
+    fn model(name: &str) -> DiscoveredModel {
+        DiscoveredModel {
+            name: name.to_string(),
+            size: 4_200_000_000,
+            family: Some("testfam".to_string()),
+            parameter_size: Some("7B".to_string()),
+            quantization: Some("Q4_K_M".to_string()),
+            has_known_capabilities: false,
+            capabilities: None,
+        }
+    }
+
     fn result(n: usize) -> DiscoveryResult {
         DiscoveryResult {
-            models: Vec::new(),
+            models: (0..n).map(|i| model(&format!("m{i}"))).collect(),
             embedding_models: Vec::new(),
             generation_models: (0..n).map(|i| format!("m{i}")).collect(),
             recommended_models: Vec::new(),
@@ -408,5 +421,120 @@ mod tests {
         assert!(cache.peek(&key(), ok.clone()).is_none());
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert!(cache.peek(&key(), ok).is_some());
+    }
+
+    /// Fetcher answering `outcomes` in order (the last repeats): `Some(n)` is a
+    /// successful discovery of `n` models, `None` a failure.
+    fn scripted(calls: Arc<AtomicUsize>, outcomes: Vec<Option<usize>>) -> DiscoveryFetcher {
+        Arc::new(move || {
+            let i = calls.fetch_add(1, Ordering::SeqCst);
+            let outcome = outcomes[i.min(outcomes.len() - 1)];
+            Box::pin(async move { outcome.map(result) })
+        })
+    }
+
+    #[tokio::test]
+    async fn empty_success_does_not_replace_a_non_empty_snapshot() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = OllamaDiscoveryCache::new(cfg());
+        let f = scripted(calls.clone(), vec![Some(2), Some(0)]);
+        let first = cache
+            .lookup(&key(), f.clone(), Duration::from_millis(100))
+            .await
+            .unwrap();
+        assert_eq!(first.result.models.len(), 2);
+        assert_eq!(first.result.models[0].name, "m0");
+
+        // Expire the fresh window; the refresh succeeds with no models.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let served = cache.peek(&key(), f.clone()).unwrap();
+        assert!(served.stale);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "the refresh ran");
+
+        // The non-empty list is preserved with its model identity/metadata.
+        let kept = cache.peek(&key(), f).unwrap();
+        assert!(kept.stale, "still the old, expired snapshot");
+        assert_eq!(kept.result.models.len(), 2);
+        assert_eq!(kept.result.models[1].name, "m1");
+        assert_eq!(kept.result.models[1].family.as_deref(), Some("testfam"));
+        assert_eq!(kept.result.models[1].parameter_size.as_deref(), Some("7B"));
+        assert_eq!(kept.result.generation_models, vec!["m0", "m1"]);
+    }
+
+    #[tokio::test]
+    async fn empty_refresh_backs_off_and_preserved_snapshot_stops_at_original_max_stale() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = OllamaDiscoveryCache::new(cfg());
+        let f = scripted(calls.clone(), vec![Some(1), Some(0)]);
+        assert!(cache
+            .lookup(&key(), f.clone(), Duration::from_millis(100))
+            .await
+            .is_some());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Triggers the (empty) refresh; it is treated as a failure.
+        assert!(cache.peek(&key(), f.clone()).unwrap().stale);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Within the failure backoff no new refresh is started.
+        assert_eq!(
+            cache.peek(&key(), f.clone()).unwrap().result.models.len(),
+            1
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "backing off");
+
+        // Past the backoff another refresh may run, but a repeated empty
+        // success still never extends the original timestamp.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(cache.peek(&key(), f.clone()).unwrap().stale);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // ~200ms elapsed; wait past the original 500ms max_stale boundary.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            cache.peek(&key(), f).is_none(),
+            "dropped at the original max_stale, not extended by empty refreshes"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_empty_refresh_after_a_non_empty_snapshot_replaces_it() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = OllamaDiscoveryCache::new(cfg());
+        let f = scripted(calls.clone(), vec![Some(1), Some(3)]);
+        assert_eq!(
+            cache
+                .lookup(&key(), f.clone(), Duration::from_millis(100))
+                .await
+                .unwrap()
+                .result
+                .models
+                .len(),
+            1
+        );
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(cache.peek(&key(), f.clone()).unwrap().stale);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let fresh = cache.peek(&key(), f).unwrap();
+        assert!(!fresh.stale);
+        assert_eq!(fresh.result.models.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn cold_empty_success_is_cached_as_empty() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cache = OllamaDiscoveryCache::new(cfg());
+        let f = scripted(calls.clone(), vec![Some(0)]);
+        let snapshot = cache
+            .lookup(&key(), f.clone(), Duration::from_millis(100))
+            .await
+            .expect("a cold empty success is a valid snapshot");
+        assert!(snapshot.result.models.is_empty());
+        assert!(!snapshot.stale);
+        // Fresh: served without another fetch.
+        assert!(cache.peek(&key(), f).is_some());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }
