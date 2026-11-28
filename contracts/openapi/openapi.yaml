@@ -1611,8 +1611,9 @@ paths:
       - Chat
       summary: POST /api/v1/chat — synchronous LLM chat.
       description: |-
-        Acquires a GPU semaphore permit (non-blocking), calls Ollama directly,
-        and returns the response. Returns 503 if no permits available.
+        Acquires a GPU semaphore permit (non-blocking), generates with the configured
+        generation backend (or the selected provider's model), and returns the
+        response. Returns 503 if no permits available.
         Supports optional model selection via the `model` field: any configured
         provider's model, bare or provider-qualified (an Ollama model must be
         installed and not embedding-only). The response `model_info` carries the same

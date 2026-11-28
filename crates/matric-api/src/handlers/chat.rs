@@ -1,4 +1,5 @@
-//! Synchronous chat handler — calls Ollama directly, bypassing the job queue.
+//! Synchronous chat handler — calls the configured generation backend directly,
+//! bypassing the job queue.
 //!
 //! GPU availability is gated by a `tokio::Semaphore` in AppState. When all
 //! permits are taken (by other chat requests or concurrent GPU usage), the
@@ -29,8 +30,10 @@ use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
-use matric_inference::discovery::ModelDiscovery;
+use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
+use matric_inference::provider::ProviderConfig;
+use matric_inference::ProviderRegistry;
 use uuid::Uuid;
 
 /// Bounded capacity of the SSE event channel for a streaming chat response.
@@ -306,8 +309,9 @@ const SYSTEM_PROMPT_OVERHEAD_TOKENS: usize = 200;
 
 /// POST /api/v1/chat — synchronous LLM chat.
 ///
-/// Acquires a GPU semaphore permit (non-blocking), calls Ollama directly,
-/// and returns the response. Returns 503 if no permits available.
+/// Acquires a GPU semaphore permit (non-blocking), generates with the configured
+/// generation backend (or the selected provider's model), and returns the
+/// response. Returns 503 if no permits available.
 /// Supports optional model selection via the `model` field: any configured
 /// provider's model, bare or provider-qualified (an Ollama model must be
 /// installed and not embedding-only). The response `model_info` carries the same
@@ -334,13 +338,13 @@ pub async fn chat_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Check backend is configured
-    let backend = match state.generation_backend() {
-        Some(b) => b,
-        None => {
-            return chat_service_unavailable("Chat generation backend is not available", 30);
-        }
-    };
+    // 2. Check backend is configured. One immutable runtime snapshot (registry,
+    //    default provider and default backend) serves the whole request, so a
+    //    concurrent configuration hot-swap cannot mix two configurations.
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    if runtime.backend.is_none() {
+        return chat_service_unavailable("Chat generation backend is not available", 30);
+    }
 
     // 2b. Check the provider is currently reachable (#630).
     // The periodic reachability probe sets this flag; if the provider (e.g.
@@ -366,7 +370,7 @@ pub async fn chat_handler(
     };
 
     // 4. Resolve model — use requested model or fall back to server default
-    let target = match resolve_chat_target(&state, req.model.as_deref(), &backend).await {
+    let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
     };
@@ -406,15 +410,13 @@ pub async fn chat_handler(
             );
 
             // Same canonical identity and shared resolved metadata as
-            // GET /chat/models for this selection (F6).
-            let default_provider = state.provider_registry().default_provider().to_string();
+            // GET /chat/models for this selection (F6), computed from the
+            // provider configuration captured with the target, never from
+            // mutable state read after generation (R2).
             let model_info = resolved_model_info(
                 &state,
                 &ContextWindowConfig::from_env(),
-                &target.provider_id,
-                &default_provider,
-                &target.model,
-                target.role,
+                &target.selection(),
             )
             .await;
 
@@ -456,6 +458,32 @@ pub async fn chat_handler(
 // MODEL VALIDATION
 // =============================================================================
 
+/// One immutable view of the inference runtime for a single chat operation.
+///
+/// Holds the provider registry (which fixes the default provider) and the
+/// default backend, captured together under one lock acquisition. Everything an
+/// operation resolves (target, canonical slug, provider endpoint/key for
+/// metadata) comes from this snapshot, so a hot-swap mid-request cannot make the
+/// response describe a different configuration than the one that served it.
+struct ChatRuntimeSnapshot {
+    backend: Option<Arc<dyn GenerationBackend>>,
+    registry: Arc<ProviderRegistry>,
+}
+
+impl ChatRuntimeSnapshot {
+    fn capture(state: &AppState) -> Self {
+        let runtime = state.inference_runtime.read().unwrap();
+        Self {
+            backend: runtime.generation_backend.clone(),
+            registry: runtime.provider_registry.clone(),
+        }
+    }
+
+    fn default_provider(&self) -> &str {
+        self.registry.default_provider()
+    }
+}
+
 /// A resolved chat request target.
 struct ChatTarget {
     /// Backend that will serve the request.
@@ -464,13 +492,73 @@ struct ChatTarget {
     provider_id: String,
     /// Bare model name as the provider knows it (the parsed slug's model).
     model: String,
-    /// Explicit role knowledge used to classify `kind` in `model_info`.
+    /// Effective role used to classify `kind` in `model_info`.
     role: ModelRole,
+    /// Default provider of the snapshot the target was resolved from.
+    default_provider: String,
+    /// The provider's configuration as captured in that snapshot.
+    provider: Option<ProviderConfig>,
+    /// The model's Ollama discovery entry, when discovery ran.
+    discovered: Option<DiscoveredModel>,
 }
 
-/// Resolve the chat model for both POST endpoints.
+impl ChatTarget {
+    fn selection(&self) -> ModelSelection<'_> {
+        ModelSelection {
+            provider_id: &self.provider_id,
+            provider: self.provider.as_ref(),
+            default_provider: &self.default_provider,
+            model: &self.model,
+            role: self.role,
+            discovered: self.discovered.as_ref(),
+        }
+    }
+}
+
+/// Everything needed to describe one model as [`ChatModelInfo`], captured from a
+/// single runtime snapshot.
+struct ModelSelection<'a> {
+    provider_id: &'a str,
+    /// Provider configuration from the snapshot (endpoint and key for metadata).
+    provider: Option<&'a ProviderConfig>,
+    default_provider: &'a str,
+    model: &'a str,
+    role: ModelRole,
+    /// Ollama discovery entry used to enrich unknown models.
+    discovered: Option<&'a DiscoveredModel>,
+}
+
+/// Role known from configuration alone: the default backend's model and a
+/// provider's configured generation model are generation models, whatever their
+/// names look like.
+fn configured_role(runtime: &ChatRuntimeSnapshot, provider_id: &str, model: &str) -> ModelRole {
+    let is_default_backend = provider_id == runtime.default_provider()
+        && runtime
+            .backend
+            .as_ref()
+            .is_some_and(|b| b.model_name() == model);
+    if is_default_backend || configured_generation_model(provider_id).as_deref() == Some(model) {
+        ModelRole::Generation
+    } else {
+        ModelRole::Unspecified
+    }
+}
+
+/// Effective role of an Ollama model for filtering and validation: an explicit
+/// embedding capability always wins; otherwise a known generation capability or
+/// configured-generation knowledge for the matching alias decides before the
+/// name heuristic is consulted.
+fn effective_ollama_role(discovered_role: ModelRole, configured: ModelRole) -> ModelRole {
+    match discovered_role {
+        ModelRole::Embedding => ModelRole::Embedding,
+        ModelRole::Generation => ModelRole::Generation,
+        ModelRole::Unspecified => configured,
+    }
+}
+
+/// Resolve the chat model for both POST endpoints from one runtime snapshot.
 ///
-/// The slug is parsed exactly once with the registry's provider-aware parser.
+/// The slug is parsed with the snapshot registry's provider-aware parser.
 /// Validation runs against the chosen provider's catalog using the *parsed*
 /// bare model name (so `ollama:qwen3:8b` matches Ollama's `qwen3:8b`), while the
 /// original qualified slug is what routes the backend. Only Ollama has an
@@ -479,31 +567,45 @@ struct ChatTarget {
 #[allow(clippy::result_large_err)]
 async fn resolve_chat_target(
     state: &AppState,
+    runtime: &ChatRuntimeSnapshot,
     requested: Option<&str>,
-    default_backend: &Arc<dyn GenerationBackend>,
 ) -> Result<ChatTarget, Response> {
-    let registry = state.provider_registry();
+    let Some(default_backend) = runtime.backend.clone() else {
+        return Err(chat_service_unavailable(
+            "Chat generation backend is not available",
+            30,
+        ));
+    };
+    let registry = &runtime.registry;
+    let default_provider = registry.default_provider().to_string();
     let Some(slug) = requested else {
+        let provider_id = default_provider.clone();
+        let model = default_backend.model_name().to_string();
+        // Best-effort discovery so an Ollama default is described exactly like
+        // its GET entry; it never rejects the default model.
+        let discovered = if provider_id == "ollama" {
+            ollama_catalog(state, registry, DISCOVERY_TIMEOUT)
+                .await
+                .and_then(|found| found.models.into_iter().find(|m| m.name == model))
+        } else {
+            None
+        };
         return Ok(ChatTarget {
-            backend: default_backend.clone(),
-            provider_id: registry.default_provider().to_string(),
-            model: default_backend.model_name().to_string(),
+            backend: default_backend,
+            provider: registry.get_provider(&provider_id).cloned(),
+            provider_id,
+            model,
             role: ModelRole::Generation,
+            default_provider,
+            discovered,
         });
     };
 
     let parsed = registry.parse_slug(slug);
-    let mut role = if (parsed.provider_id == registry.default_provider()
-        && parsed.model == default_backend.model_name())
-        || configured_generation_model(&parsed.provider_id).as_deref()
-            == Some(parsed.model.as_str())
-    {
-        ModelRole::Generation
-    } else {
-        ModelRole::Unspecified
-    };
+    let mut role = configured_role(runtime, &parsed.provider_id, &parsed.model);
+    let mut discovered = None;
     if parsed.provider_id == "ollama" {
-        role = validate_chat_model(&parsed.model, state, role).await?;
+        (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
     }
     let backend: Arc<dyn GenerationBackend> = match registry.resolve_generation_boxed(slug) {
         Ok(backend) => Arc::from(backend),
@@ -515,53 +617,47 @@ async fn resolve_chat_target(
     };
     Ok(ChatTarget {
         backend,
+        provider: registry.get_provider(&parsed.provider_id).cloned(),
         provider_id: parsed.provider_id,
         model: parsed.model,
         role,
+        default_provider,
+        discovered,
     })
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is
-/// installed on Ollama and is not embedding-only. Returns the model's role:
-/// the discovered capability when known, otherwise `fallback`.
+/// installed on Ollama and is not embedding-only. Returns the model's effective
+/// role (see [`effective_ollama_role`]) and its discovery entry; when discovery
+/// is unavailable the request is allowed through with the `configured` role.
 #[allow(clippy::result_large_err)]
 async fn validate_chat_model(
     model: &str,
     state: &AppState,
-    fallback: ModelRole,
-) -> Result<ModelRole, axum::response::Response> {
-    let discovery = ModelDiscovery::new(ollama_base_url(&state.provider_registry()));
-    let models = match discovery.discover_models().await {
-        Ok(result) => result,
-        Err(e) => {
-            let diagnostic = e.to_string();
-            warn!(
-                error_len = diagnostic.chars().count(),
-                "Failed to discover models for chat validation"
-            );
-            // If discovery fails, allow the request through — Ollama will reject if invalid
-            return Ok(fallback);
-        }
+    registry: &ProviderRegistry,
+    configured: ModelRole,
+) -> Result<(ModelRole, Option<DiscoveredModel>), axum::response::Response> {
+    // If discovery fails, allow the request through — Ollama will reject if invalid
+    let Some(models) = ollama_catalog(state, registry, DISCOVERY_TIMEOUT).await else {
+        return Ok((configured, None));
     };
 
     // Check model is installed
-    let Some(found) = models.models.iter().find(|m| m.name == model) else {
+    let Some(found) = models.models.into_iter().find(|m| m.name == model) else {
         return Err(
             ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response(),
         );
     };
 
     // Check it's not an embedding-only model
-    if found.is_likely_embedding() {
+    let role = effective_ollama_role(found.role(), configured);
+    if is_embedding_only(role, &found.name) {
         return Err(
             ApiError::BadRequest(CHAT_MODEL_UNSUPPORTED_MESSAGE.to_string()).into_response(),
         );
     }
 
-    Ok(match found.role() {
-        ModelRole::Unspecified => fallback,
-        explicit => explicit,
-    })
+    Ok((role, Some(found)))
 }
 
 /// Build ChatModelInfo for `model_name` served by `provider_id`.
@@ -1007,7 +1103,7 @@ async fn pump_chat_stream<S>(
     mut chunks: S,
     tx: mpsc::Sender<ChatStreamFrame>,
     metrics: Arc<ChatStreamMetrics>,
-    model_name: String,
+    done_model: String,
     send_timeout: Duration,
     session: String,
     store: ChatStreamStore,
@@ -1077,7 +1173,7 @@ async fn pump_chat_stream<S>(
 
     // Stream exhausted normally — emit the terminal `done` frame.
     seq += 1;
-    let frame = ChatStreamFrame::done(&model_name);
+    let frame = ChatStreamFrame::done(&done_model);
     store.append(&session, &frame.to_stored(seq)).await;
     let _ = tx.send(frame.with_id(format!("{session}-{seq}"))).await;
     metrics.streams_completed.fetch_add(1, Ordering::Relaxed);
@@ -1147,11 +1243,11 @@ pub async fn chat_stream_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Backend configured?
-    let backend = match state.generation_backend() {
-        Some(b) => b,
-        None => return chat_service_unavailable("Chat generation backend is not available", 30),
-    };
+    // 2. Backend configured? One immutable runtime snapshot for the request.
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    if runtime.backend.is_none() {
+        return chat_service_unavailable("Chat generation backend is not available", 30);
+    }
 
     // 2b. Provider reachable? (#630)
     if !state.inference_available.load(Ordering::Relaxed) {
@@ -1169,10 +1265,12 @@ pub async fn chat_stream_handler(
     };
 
     // 4. Resolve model — requested or server default.
-    let target = match resolve_chat_target(&state, req.model.as_deref(), &backend).await {
+    let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
     };
+    // The `done` frame reports the canonical slug clients send back (L1).
+    let done_model = model_slug(&target.provider_id, &target.default_provider, &target.model);
     let chat_backend = target.backend;
     let model_name = chat_backend.model_name().to_string();
 
@@ -1222,7 +1320,7 @@ pub async fn chat_stream_handler(
                     chunks,
                     tx,
                     metrics,
-                    model_name,
+                    done_model,
                     send_timeout,
                     session,
                     store,
@@ -1304,14 +1402,21 @@ impl std::fmt::Debug for ListChatModelsResponse {
     )
 )]
 pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoResponse {
-    let registry = ModelRegistry::new();
-    let config = ContextWindowConfig::from_env();
-    let provider_registry = state.provider_registry();
-    let default_provider = provider_registry.default_provider().to_string();
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    build_chat_model_list(&state, &runtime).await
+}
 
-    // Default model: from generation_backend if configured, else from env
-    let default_model = state
-        .generation_backend()
+/// Build the chat model list entirely from `runtime`, one snapshot: the
+/// enumeration, the default model/provider and every provider's metadata
+/// request all describe the same configuration.
+async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) -> Response {
+    let config = ContextWindowConfig::from_env();
+    let provider_registry = &runtime.registry;
+    let default_provider = runtime.default_provider().to_string();
+
+    // Default model: from the snapshot's backend if configured, else from env
+    let default_model = runtime
+        .backend
         .as_ref()
         .map(|b| b.model_name().to_string())
         .unwrap_or_else(|| {
@@ -1320,7 +1425,7 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
         });
 
     // Configured generation models of non-Ollama providers.
-    let mut provider_models = Vec::new();
+    let mut provider_models: Vec<(&ProviderConfig, String)> = Vec::new();
     for id in provider_registry.provider_ids() {
         if id == "ollama" {
             continue;
@@ -1342,62 +1447,64 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
                 None => continue,
             }
         };
-        provider_models.push((provider.id.clone(), model));
+        provider_models.push((provider, model));
     }
 
     // Ollama discovery and every provider's metadata lookup run concurrently and
     // each is bounded, so a hung Ollama endpoint cannot hold back the other
     // providers' entries beyond its own deadline, and cached metadata makes the
     // provider side effectively free on warm calls.
-    let discovery = discover_ollama_models(&provider_registry);
-    let provider_infos = futures::future::join_all(provider_models.iter().map(|(id, model)| {
-        resolved_model_info(
-            &state,
-            &config,
-            id,
-            &default_provider,
-            model,
-            ModelRole::Generation,
-        )
-    }));
+    let discovery = ollama_catalog(state, provider_registry, OLLAMA_LIST_TIMEOUT);
+    let provider_infos =
+        futures::future::join_all(provider_models.iter().map(|(provider, model)| async {
+            resolved_model_info(
+                state,
+                &config,
+                &ModelSelection {
+                    provider_id: &provider.id,
+                    provider: Some(provider),
+                    default_provider: &default_provider,
+                    model,
+                    role: ModelRole::Generation,
+                    discovered: None,
+                },
+            )
+            .await
+        }));
     let (discovered, provider_infos) = tokio::join!(discovery, provider_infos);
 
     let mut models: Vec<ChatModelInfo> = Vec::new();
 
     if let Some(discovered) = discovered.as_ref() {
-        for m in discovered
-            .models
-            .iter()
-            .filter(|m| !m.is_likely_embedding())
-        {
-            let slug = model_slug("ollama", &default_provider, &m.name);
-            let mut info = build_model_info(
-                "ollama",
-                &slug,
-                &m.name,
-                &registry,
+        for m in &discovered.models {
+            // Effective role first (configured-generation knowledge for the
+            // matching alias, explicit embedding capability, then the name
+            // heuristic), then the same role drives filtering and metadata.
+            let role = effective_ollama_role(m.role(), configured_role(runtime, "ollama", &m.name));
+            if is_embedding_only(role, &m.name) {
+                continue;
+            }
+            let info = resolved_model_info(
+                state,
                 &config,
-                ProviderContextReport::default(),
-                m.role(),
-            );
-            // For models not in the profile registry, fill in what we can from Ollama discovery
-            if info.parameter_size.is_none() {
-                info.parameter_size = m.parameter_size.clone();
-            }
-            if info.family.is_none() {
-                info.family = m.family.clone();
-            }
+                &ModelSelection {
+                    provider_id: "ollama",
+                    provider: provider_registry.get_provider("ollama"),
+                    default_provider: &default_provider,
+                    model: &m.name,
+                    role,
+                    discovered: Some(m),
+                },
+            )
+            .await;
             models.push(info);
         }
     }
 
-    for ((provider_id, _), mut info) in provider_models.iter().zip(provider_infos) {
+    for info in provider_infos {
         // Embedding-only models are excluded for every provider.
         if info.kind == ChatModelKind::Embedding || models.iter().any(|m| m.model == info.model) {
             continue;
-        }
-        if info.family.is_none() {
-            info.family = Some(provider_id.clone());
         }
         models.push(info);
     }
@@ -1424,7 +1531,7 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
 
 /// Base URL of the registered Ollama provider, falling back to the environment
 /// chain used when the registry was built.
-fn ollama_base_url(registry: &matric_inference::ProviderRegistry) -> String {
+fn ollama_base_url(registry: &ProviderRegistry) -> String {
     registry
         .get_provider("ollama")
         .map(|p| p.base_url.clone())
@@ -1435,24 +1542,44 @@ fn ollama_base_url(registry: &matric_inference::ProviderRegistry) -> String {
         })
 }
 
-/// Discover installed Ollama models within [`OLLAMA_LIST_TIMEOUT`]. A failure or
-/// timeout is `None`; the caller still lists the other providers.
-async fn discover_ollama_models(
-    registry: &matric_inference::ProviderRegistry,
+/// Discover installed Ollama models within `deadline`, through the outbound
+/// destination policy.
+///
+/// The registered Ollama URL is authorized now with
+/// `state.inference_destination_policy` and the request uses the approved
+/// client: DNS pinned to the approved answers, no redirects, no proxies, denied
+/// address classes refused, and the response body streamed under the same byte
+/// cap as provider `/models`. The deadline covers authorization (DNS) and the
+/// request; the client itself keeps its own 5 s limit. A policy denial, failure
+/// or timeout is `None`; callers still list/serve the other providers.
+async fn ollama_catalog(
+    state: &AppState,
+    registry: &ProviderRegistry,
+    deadline: Duration,
 ) -> Option<matric_inference::discovery::DiscoveryResult> {
-    let discovery = ModelDiscovery::new(ollama_base_url(registry));
-    match tokio::time::timeout(OLLAMA_LIST_TIMEOUT, discovery.discover_models()).await {
+    let base_url = ollama_base_url(registry);
+    let attempt = async {
+        ModelDiscovery::via_policy(
+            &state.inference_destination_policy,
+            &base_url,
+            DISCOVERY_TIMEOUT,
+        )
+        .await?
+        .discover_models()
+        .await
+    };
+    match tokio::time::timeout(deadline, attempt).await {
         Ok(Ok(result)) => Some(result),
         Ok(Err(e)) => {
             let diagnostic = e.to_string();
             warn!(
                 error_len = diagnostic.chars().count(),
-                "Failed to discover chat models"
+                "Failed to discover Ollama models for chat"
             );
             None
         }
         Err(_) => {
-            warn!("Chat model discovery timed out");
+            warn!("Ollama model discovery for chat timed out");
             None
         }
     }
@@ -1461,14 +1588,14 @@ async fn discover_ollama_models(
 /// Provider-reported context for `model`, via the shared catalog.
 ///
 /// Skipped (default report) when an operator override already decides the
-/// window. Each catalog refresh re-authorizes the registered destination through
-/// `state.inference_destination_policy` and uses a policy-approved client; any
-/// failure yields the default report so the resolver falls through to the
-/// registry and default tiers.
+/// window. Each catalog refresh re-authorizes the captured provider's
+/// registered destination through `state.inference_destination_policy` and uses
+/// a policy-approved client; any failure yields the default report so the
+/// resolver falls through to the registry and default tiers.
 async fn provider_reported_context(
     state: &AppState,
     config: &ContextWindowConfig,
-    provider: &matric_inference::provider::ProviderConfig,
+    provider: &ProviderConfig,
     model: &str,
 ) -> ProviderContextReport {
     if config.override_for(&provider.id, model).is_some() {
@@ -1499,37 +1626,57 @@ async fn provider_reported_context(
         .unwrap_or_default()
 }
 
-/// Canonical [`ChatModelInfo`] for `model` on `provider_id`.
+/// Canonical [`ChatModelInfo`] for one selection.
 ///
 /// The single construction path shared by `GET /chat/models` and the chat POST
-/// response, so both report the same identity (`model_slug`) and the same
-/// resolved metadata for the same selection.
+/// response, so both report the same identity (`model_slug`), the same resolved
+/// metadata and the same enrichment (Ollama discovery's family and parameter
+/// size, the provider id as family for unknown non-Ollama models) for the same
+/// selection. It reads only `selection`, which was captured from one runtime
+/// snapshot; it never consults mutable runtime state.
 async fn resolved_model_info(
     state: &AppState,
     config: &ContextWindowConfig,
-    provider_id: &str,
-    default_provider: &str,
-    model: &str,
-    role: ModelRole,
+    selection: &ModelSelection<'_>,
 ) -> ChatModelInfo {
-    let slug = model_slug(provider_id, default_provider, model);
-    let reported = if provider_id == "ollama" {
+    let slug = model_slug(
+        selection.provider_id,
+        selection.default_provider,
+        selection.model,
+    );
+    let reported = if selection.provider_id == "ollama" {
         ProviderContextReport::default()
     } else {
-        match state.provider_registry().get_provider(provider_id) {
-            Some(provider) => provider_reported_context(state, config, provider, model).await,
+        match selection.provider {
+            Some(provider) => {
+                provider_reported_context(state, config, provider, selection.model).await
+            }
             None => ProviderContextReport::default(),
         }
     };
-    build_model_info(
-        provider_id,
+    let mut info = build_model_info(
+        selection.provider_id,
         &slug,
-        model,
+        selection.model,
         &ModelRegistry::new(),
         config,
         reported,
-        role,
-    )
+        selection.role,
+    );
+    if selection.provider_id == "ollama" {
+        // For models not in the profile registry, fill in what we can from Ollama discovery
+        if let Some(found) = selection.discovered {
+            if info.parameter_size.is_none() {
+                info.parameter_size = found.parameter_size.clone();
+            }
+            if info.family.is_none() {
+                info.family = found.family.clone();
+            }
+        }
+    } else if info.family.is_none() {
+        info.family = Some(selection.provider_id.to_string());
+    }
+    info
 }
 
 // =============================================================================

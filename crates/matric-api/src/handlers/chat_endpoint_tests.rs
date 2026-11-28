@@ -86,7 +86,13 @@ async fn ollama_mock(names: Vec<&'static str>) -> (SocketAddr, MockLog) {
     let body = serde_json::json!({
         "models": names
             .iter()
-            .map(|n| serde_json::json!({"name": n, "size": 1}))
+            .map(|n| {
+                serde_json::json!({
+                    "name": n,
+                    "size": 1,
+                    "details": {"family": "testfam", "parameter_size": "7B"}
+                })
+            })
             .collect::<Vec<_>>()
     });
     let router = Router::new().route(
@@ -436,8 +442,8 @@ async fn stream_post(state: &AppState, model: Option<&str>) -> StatusCode {
 }
 
 async fn target_status(state: &AppState, slug: &str) -> Result<(String, String), StatusCode> {
-    let backend = state.generation_backend().unwrap();
-    match resolve_chat_target(state, Some(slug), &backend).await {
+    let runtime = ChatRuntimeSnapshot::capture(state);
+    match resolve_chat_target(state, &runtime, Some(slug)).await {
         Ok(target) => Ok((target.provider_id, target.model)),
         Err(response) => Err(response.status()),
     }
@@ -560,14 +566,16 @@ async fn every_advertised_slug_is_accepted_by_sync_and_stream_post() {
 // F6: GET and POST agree on identity and metadata for the same selection
 // ---------------------------------------------------------------------------
 
-fn identity(info: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "model": info["model"],
-        "kind": info["kind"],
-        "context_window": info["context_window"],
-        "context_window_source": info["context_window_source"],
-        "estimated_available_context": info["estimated_available_context"],
-    })
+/// The complete serialized `model_info` POST would return for `slug` on a
+/// stable configuration, built the same way the POST handlers build it.
+async fn post_model_info_for(state: &AppState, slug: &str) -> serde_json::Value {
+    let runtime = ChatRuntimeSnapshot::capture(state);
+    let target = resolve_chat_target(state, &runtime, Some(slug))
+        .await
+        .unwrap_or_else(|r| panic!("{slug} rejected: {}", r.status()));
+    let info =
+        resolved_model_info(state, &ContextWindowConfig::from_env(), &target.selection()).await;
+    serde_json::to_value(info).unwrap()
 }
 
 #[tokio::test]
@@ -584,7 +592,8 @@ async fn get_and_post_report_the_same_model_info_for_a_non_default_provider_mode
     assert_eq!(status, StatusCode::OK, "{posted}");
     let post_info = &posted["model_info"];
     assert_eq!(post_info["model"], slug, "qualified identity preserved");
-    assert_eq!(identity(post_info), identity(&get_info));
+    // Every serialized field, not a subset (R3).
+    assert_eq!(post_info, &get_info);
 }
 
 #[tokio::test]
@@ -595,11 +604,10 @@ async fn get_and_post_agree_for_default_provider_model_and_unknown_model() {
     // Default model: bare slug on both, same provider metadata.
     let (status, posted) = sync_post(&state, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        identity(&posted["model_info"]),
-        identity(entry(&listed, "proxy-model"))
-    );
+    assert_eq!(&posted["model_info"], entry(&listed, "proxy-model"));
     assert_eq!(posted["model_info"]["context_window"], 131_072);
+    // Unknown non-Ollama model: the provider id family enrichment is shared.
+    assert_eq!(posted["model_info"]["family"], "llamacpp");
 
     // A selected non-default model the provider does not list: both fall back
     // to the same default tier under the same qualified identity.
@@ -608,4 +616,497 @@ async fn get_and_post_agree_for_default_provider_model_and_unknown_model() {
     assert_eq!(posted["model_info"]["model"], "openai:unlisted-model");
     assert_eq!(posted["model_info"]["context_window_source"], "default");
     assert!(posted["model_info"]["context_window"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn get_and_post_serialize_identical_model_info_for_discovered_ollama_models() {
+    let (state, _) = matrix_state().await;
+    let (_, listed) = list(&state).await;
+    let get_info = entry(&listed, "ollama:qwen3:8b");
+    // POST builds it through the same path, including discovery enrichment.
+    assert_eq!(
+        &post_model_info_for(&state, "ollama:qwen3:8b").await,
+        get_info
+    );
+
+    // An Ollama model absent from the profile registry takes family and
+    // parameter size from discovery on both sides.
+    let (ollama, _) = ollama_mock(vec!["custom-local:1b"]).await;
+    let (llama, _) = openai_mock(vec![]).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+        ],
+        "llamacpp",
+        "m",
+    )
+    .await;
+    let (_, listed) = list(&state).await;
+    let get_info = entry(&listed, "ollama:custom-local:1b");
+    assert_eq!(get_info["family"], "testfam");
+    assert_eq!(get_info["parameter_size"], "7B");
+    assert_eq!(
+        &post_model_info_for(&state, "ollama:custom-local:1b").await,
+        get_info
+    );
+}
+
+#[tokio::test]
+async fn default_ollama_post_without_a_model_matches_its_get_entry() {
+    let (ollama, _) = ollama_mock(vec!["custom-local:1b"]).await;
+    let state = state_with(
+        vec![provider("ollama", format!("http://{ollama}"), None, true)],
+        "ollama",
+        "custom-local:1b",
+    )
+    .await;
+    let (_, listed) = list(&state).await;
+    let get_info = entry(&listed, "custom-local:1b");
+    assert_eq!(get_info["family"], "testfam");
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    let target = resolve_chat_target(&state, &runtime, None)
+        .await
+        .unwrap_or_else(|r| panic!("default rejected: {}", r.status()));
+    let info = resolved_model_info(
+        &state,
+        &ContextWindowConfig::from_env(),
+        &target.selection(),
+    )
+    .await;
+    assert_eq!(&serde_json::to_value(info).unwrap(), get_info);
+}
+
+// ---------------------------------------------------------------------------
+// R1: configured Ollama generation alias named like an embedder
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn default_ollama_alias_named_like_an_embedder_is_listed_and_accepted() {
+    let (ollama, _) =
+        ollama_mock(vec!["team-embed-assistant", "nomic-embed-text", "qwen3:8b"]).await;
+    let state = state_with(
+        vec![provider("ollama", format!("http://{ollama}"), None, true)],
+        "ollama",
+        "team-embed-assistant",
+    )
+    .await;
+
+    let (status, body) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    // GET includes it, as the default (bare slug), classified as chat.
+    assert_eq!(body["default_model"], "team-embed-assistant");
+    let alias = entry(&body, "team-embed-assistant");
+    assert_eq!(alias["kind"], "chat");
+    assert!(alias["context_window"].as_u64().unwrap() > 0);
+    assert_eq!(alias["model"], body["default_model"]);
+    // A real embedder that is not the configured generation model stays out.
+    assert!(!body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["model"].as_str().unwrap().contains("nomic")));
+    entry(&body, "qwen3:8b");
+
+    // Both POST handlers resolve through `resolve_chat_target`: the bare and
+    // the qualified slug of the configured alias are accepted, an unconfigured
+    // embedder is still rejected.
+    for slug in ["team-embed-assistant", "ollama:team-embed-assistant"] {
+        assert_eq!(
+            target_status(&state, slug).await,
+            Ok(("ollama".to_string(), "team-embed-assistant".to_string())),
+            "{slug}"
+        );
+    }
+    assert_eq!(
+        target_status(&state, "nomic-embed-text").await,
+        Err(StatusCode::BAD_REQUEST)
+    );
+}
+
+#[test]
+fn explicit_embedding_capability_beats_configured_generation_knowledge() {
+    assert_eq!(
+        effective_ollama_role(ModelRole::Embedding, ModelRole::Generation),
+        ModelRole::Embedding
+    );
+    assert_eq!(
+        effective_ollama_role(ModelRole::Generation, ModelRole::Unspecified),
+        ModelRole::Generation
+    );
+    assert_eq!(
+        effective_ollama_role(ModelRole::Unspecified, ModelRole::Generation),
+        ModelRole::Generation
+    );
+    assert_eq!(
+        effective_ollama_role(ModelRole::Unspecified, ModelRole::Unspecified),
+        ModelRole::Unspecified
+    );
+}
+
+// ---------------------------------------------------------------------------
+// R2: one immutable runtime snapshot per operation
+// ---------------------------------------------------------------------------
+
+/// OpenAI-compatible mock whose chat completion blocks until released.
+async fn gated_openai_mock(
+    model: &'static str,
+    ctx: usize,
+) -> (
+    SocketAddr,
+    MockLog,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let log = MockLog::default();
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let models_log = log.clone();
+    let chat_log = log.clone();
+    let (chat_started, chat_release) = (started.clone(), release.clone());
+    let router = Router::new()
+        .route(
+            "/v1/models",
+            get(move |headers: HeaderMap| {
+                let log = models_log.clone();
+                async move {
+                    log.models_hits.fetch_add(1, Ordering::SeqCst);
+                    if let Some(auth) = headers.get("authorization").and_then(|v| v.to_str().ok()) {
+                        log.auth_headers.lock().unwrap().push(auth.to_string());
+                    }
+                    Json(serde_json::json!({"data": [{"id": model, "context_length": ctx}]}))
+                }
+            }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move || {
+                let log = chat_log.clone();
+                let started = chat_started.clone();
+                let release = chat_release.clone();
+                async move {
+                    log.chat_hits.fetch_add(1, Ordering::SeqCst);
+                    started.notify_one();
+                    release.notified().await;
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-test",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }]
+                    }))
+                }
+            }),
+        );
+    (serve(router).await, log, started, release)
+}
+
+/// Replace the live runtime with a registry where `openai` is the default
+/// provider at `openai_url` with `key`.
+fn hot_swap_to_openai_default(state: &AppState, openai_url: String, key: &str, model: &str) {
+    let mut registry = ProviderRegistry::new("openai".to_string());
+    registry.register(closed_ollama());
+    registry.register(provider("openai", openai_url, Some(key), true));
+    let backend = registry
+        .resolve_generation_boxed(&format!("openai:{model}"))
+        .expect("swapped default backend");
+    *state.inference_runtime.write().unwrap() = InferenceRuntime {
+        generation_backend: Some(Arc::from(backend)),
+        provider_registry: Arc::new(registry),
+    };
+}
+
+#[tokio::test]
+async fn post_response_describes_the_configuration_captured_before_a_mid_generation_hot_swap() {
+    let (a_addr, a_log, started, release) = gated_openai_mock("swap-model", 272_000).await;
+    let (b_addr, b_log) = openai_mock(vec![("swap-model", 1_000_000)]).await;
+    let (c_addr, _) = openai_mock(vec![("proxy-model", 8_192)]).await;
+    let state = state_with(
+        vec![
+            closed_ollama(),
+            provider("llamacpp", format!("http://{c_addr}/v1"), None, true),
+            provider(
+                "openai",
+                format!("http://{a_addr}/v1"),
+                Some("key-a"),
+                false,
+            ),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+
+    let post_state = state.clone();
+    let post = tokio::spawn(async move {
+        let response = chat_handler(
+            State(post_state),
+            Json(chat_request(Some("openai:swap-model"))),
+        )
+        .await
+        .into_response();
+        body_json(response).await
+    });
+
+    // Generation is now paused inside provider A. Hot-swap everything: the
+    // provider's URL and key change and it becomes the default provider.
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("generation started");
+    hot_swap_to_openai_default(&state, format!("http://{b_addr}/v1"), "key-b", "swap-model");
+    release.notify_one();
+
+    let (status, posted) = post.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    let info = &posted["model_info"];
+    // Captured target: qualified under the captured default (llamacpp), with
+    // provider A's metadata fetched using A's key; B was never consulted.
+    assert_eq!(info["model"], "openai:swap-model");
+    assert_eq!(info["context_window"], 272_000);
+    assert_eq!(info["context_window_source"], "provider");
+    assert_eq!(a_log.models_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        a_log.auth_headers.lock().unwrap().as_slice(),
+        ["Bearer key-a"]
+    );
+    assert_eq!(b_log.models_hits.load(Ordering::SeqCst), 0);
+    assert!(b_log.auth_headers.lock().unwrap().is_empty());
+
+    // A later, independent GET legitimately reflects the new configuration.
+    let (status, listed) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed["default_model"], "swap-model");
+    let now = entry(&listed, "swap-model");
+    assert_eq!(now["context_window"], 1_000_000);
+}
+
+#[tokio::test]
+async fn list_describes_its_captured_snapshot_even_if_the_runtime_changes_mid_operation() {
+    let configured = configured_generation_model("openai").unwrap();
+    let leaked: &'static str = Box::leak(configured.clone().into_boxed_str());
+    let (a_addr, _) = openai_mock(vec![(leaked, 272_000)]).await;
+    let (b_addr, b_log) = openai_mock(vec![(leaked, 1_000_000)]).await;
+    let (c_addr, _) = openai_mock(vec![("proxy-model", 8_192)]).await;
+    let state = state_with(
+        vec![
+            closed_ollama(),
+            provider("llamacpp", format!("http://{c_addr}/v1"), None, true),
+            provider(
+                "openai",
+                format!("http://{a_addr}/v1"),
+                Some("key-a"),
+                false,
+            ),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    hot_swap_to_openai_default(&state, format!("http://{b_addr}/v1"), "key-b", leaked);
+
+    let (status, body) = body_json(build_chat_model_list(&state, &runtime).await).await;
+    assert_eq!(status, StatusCode::OK);
+    // Captured default and captured openai endpoint, not the swapped ones.
+    assert_eq!(body["default_model"], "proxy-model");
+    let openai = entry(&body, &format!("openai:{configured}"));
+    assert_eq!(openai["context_window"], 272_000);
+    assert_eq!(b_log.models_hits.load(Ordering::SeqCst), 0);
+}
+
+// ---------------------------------------------------------------------------
+// M1: Ollama discovery goes through the destination policy
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn list_does_not_follow_an_ollama_redirect() {
+    let (internal, internal_log) = ollama_mock(vec!["internal-only"]).await;
+    let target = format!("http://{internal}/api/tags");
+    let redirector = Router::new().route(
+        "/api/tags",
+        get(move || {
+            let target = target.clone();
+            async move { axum::response::Redirect::temporary(&target) }
+        }),
+    );
+    let ollama = serve(redirector).await;
+    let (llama, _) = openai_mock(vec![]).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+        ],
+        "llamacpp",
+        "m",
+    )
+    .await;
+    let (status, body) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["model"].as_str().unwrap().contains("internal-only")));
+    assert_eq!(
+        internal_log.tags_hits.load(Ordering::SeqCst),
+        0,
+        "the redirect target must never be contacted"
+    );
+}
+
+#[tokio::test]
+async fn list_and_validation_refuse_an_ollama_destination_the_policy_denies() {
+    // Link-local/metadata address: never contacted, so both calls are fast
+    // (an unpoliced client would sit on its connect timeout instead).
+    let (llama, _) = openai_mock(vec![]).await;
+    let state = state_with(
+        vec![
+            provider(
+                "ollama",
+                "http://169.254.169.254:11434".to_string(),
+                None,
+                false,
+            ),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+        ],
+        "llamacpp",
+        "m",
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let (status, body) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["model"].as_str().unwrap().starts_with("ollama:")));
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    assert!(ollama_catalog(&state, &runtime.registry, DISCOVERY_TIMEOUT)
+        .await
+        .is_none());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "denied before any connection, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn list_drops_an_oversized_ollama_catalog_and_keeps_other_providers() {
+    let huge = "x".repeat(5 * 1024 * 1024);
+    let ollama = serve(Router::new().route(
+        "/api/tags",
+        get(move || {
+            let huge = huge.clone();
+            async move { huge }
+        }),
+    ))
+    .await;
+    let (llama, _) = openai_mock(vec![("proxy-model", 32_000)]).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    let (status, body) = list(&state).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["models"].as_array().unwrap().len(), 1);
+    assert_eq!(entry(&body, "proxy-model")["context_window"], 32_000);
+}
+
+#[tokio::test]
+async fn community_localhost_ollama_still_works_under_the_policy() {
+    let (ollama, log) = ollama_mock(vec!["qwen3:8b"]).await;
+    let (llama, _) = openai_mock(vec![]).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+        ],
+        "llamacpp",
+        "m",
+    )
+    .await;
+    let (_, body) = list(&state).await;
+    entry(&body, "ollama:qwen3:8b");
+    assert_eq!(log.tags_hits.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// L1: the stream `done` frame carries the canonical slug
+// ---------------------------------------------------------------------------
+
+/// OpenAI-compatible mock that streams `content` as SSE.
+async fn sse_openai_mock(content: &'static str) -> SocketAddr {
+    let body = format!(
+        "data: {{\"id\":\"c\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\ndata: [DONE]\n\n"
+    );
+    serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let body = body.clone();
+            async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+        }),
+    ))
+    .await
+}
+
+/// Run a stream POST to completion and return the `done` frame's JSON.
+async fn stream_done_frame(state: &AppState, model: Option<&str>) -> serde_json::Value {
+    let response = chat_stream_handler(
+        State(state.clone()),
+        HeaderMap::new(),
+        Json(chat_request(model)),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = tokio::time::timeout(
+        Duration::from_secs(10),
+        axum::body::to_bytes(response.into_body(), usize::MAX),
+    )
+    .await
+    .expect("stream ends")
+    .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.trim() == "event: done" {
+            for data in lines.by_ref() {
+                if let Some(json) = data.strip_prefix("data:") {
+                    return serde_json::from_str(json.trim()).unwrap();
+                }
+            }
+        }
+    }
+    panic!("no done frame in {text}");
+}
+
+#[tokio::test]
+async fn stream_done_frame_reports_the_canonical_slug_for_a_non_default_provider() {
+    let default = sse_openai_mock("hi").await;
+    let other = sse_openai_mock("yo").await;
+    let state = state_with(
+        vec![
+            closed_ollama(),
+            provider("llamacpp", format!("http://{default}/v1"), None, true),
+            provider("openai", format!("http://{other}/v1"), Some("k"), false),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+
+    // Non-default provider: the qualified slug a client can send back.
+    let done = stream_done_frame(&state, Some("openai:gpt-4o-mini")).await;
+    assert_eq!(done["model"], "openai:gpt-4o-mini");
+    assert_eq!(done["finish_reason"], "stop");
+    // Default provider: the bare slug, as GET advertises it.
+    let done = stream_done_frame(&state, None).await;
+    assert_eq!(done["model"], "proxy-model");
 }
