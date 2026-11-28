@@ -30,6 +30,7 @@ use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
+use matric_inference::chat_ollama_cache::DiscoveryFetcher;
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
 use matric_inference::provider::ProviderConfig;
@@ -362,7 +363,7 @@ pub async fn chat_handler(
         }
     };
 
-    let _permit = match semaphore.try_acquire() {
+    let permit = match semaphore.try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
             return chat_service_unavailable("Chat service is currently at capacity", 5);
@@ -398,16 +399,29 @@ pub async fn chat_handler(
         "Starting chat request"
     );
 
-    match chat_backend
+    let generated = chat_backend
         .generate_with_system(SYSTEM_PROMPT, &prompt)
-        .await
-    {
+        .await;
+    // The generation permit covers generation only. Response metadata below may
+    // do (bounded) I/O, which must never occupy a scarce GPU slot (W44-1).
+    drop(permit);
+
+    match generated {
         Ok(content) => {
             info!(
                 model = model_name,
                 response_len = content.len(),
                 "Chat response generated"
             );
+
+            // A no-model request describes the default Ollama model from the
+            // shared discovery cache only: cached or stale metadata is used,
+            // and a cold cache falls back to the registry/default description
+            // while a background refresh fills it. It never awaits discovery.
+            let mut target = target;
+            if req.model.is_none() {
+                enrich_default_target_from_cache(&state, &runtime.registry, &mut target);
+            }
 
             // Same canonical identity and shared resolved metadata as
             // GET /chat/models for this selection (F6), computed from the
@@ -451,7 +465,6 @@ pub async fn chat_handler(
             .into_response()
         }
     }
-    // _permit dropped here — semaphore slot released
 }
 
 // =============================================================================
@@ -581,15 +594,10 @@ async fn resolve_chat_target(
     let Some(slug) = requested else {
         let provider_id = default_provider.clone();
         let model = default_backend.model_name().to_string();
-        // Best-effort discovery so an Ollama default is described exactly like
-        // its GET entry; it never rejects the default model.
-        let discovered = if provider_id == "ollama" {
-            ollama_catalog(state, registry, DISCOVERY_TIMEOUT)
-                .await
-                .and_then(|found| found.models.into_iter().find(|m| m.name == model))
-        } else {
-            None
-        };
+        // No discovery here: the default model is never validated, and any
+        // optional Ollama enrichment is applied by the synchronous handler from
+        // the shared cache (see `enrich_default_target_from_cache`), never on the
+        // generation path.
         return Ok(ChatTarget {
             backend: default_backend,
             provider: registry.get_provider(&provider_id).cloned(),
@@ -597,7 +605,7 @@ async fn resolve_chat_target(
             model,
             role: ModelRole::Generation,
             default_provider,
-            discovered,
+            discovered: None,
         });
     };
 
@@ -1454,7 +1462,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
     // each is bounded, so a hung Ollama endpoint cannot hold back the other
     // providers' entries beyond its own deadline, and cached metadata makes the
     // provider side effectively free on warm calls.
-    let discovery = ollama_catalog(state, provider_registry, OLLAMA_LIST_TIMEOUT);
+    let discovery = ollama_catalog_cached(state, provider_registry, OLLAMA_LIST_TIMEOUT);
     let provider_infos =
         futures::future::join_all(provider_models.iter().map(|(provider, model)| async {
             resolved_model_info(
@@ -1542,32 +1550,36 @@ fn ollama_base_url(registry: &ProviderRegistry) -> String {
         })
 }
 
-/// Discover installed Ollama models within `deadline`, through the outbound
-/// destination policy.
+/// One policy-authorized discovery of the registered Ollama endpoint.
 ///
-/// The registered Ollama URL is authorized now with
-/// `state.inference_destination_policy` and the request uses the approved
-/// client: DNS pinned to the approved answers, no redirects, no proxies, denied
-/// address classes refused, and the response body streamed under the same byte
-/// cap as provider `/models`. The deadline covers authorization (DNS) and the
-/// request; the client itself keeps its own 5 s limit. A policy denial, failure
-/// or timeout is `None`; callers still list/serve the other providers.
+/// The registered Ollama URL is authorized now with `policy` and the request
+/// uses the approved client: DNS pinned to the approved answers, no redirects,
+/// no proxies, denied address classes refused, and the response body streamed
+/// under the same byte cap as provider `/models`. The client keeps its own 5 s
+/// limit.
+async fn discover_ollama_via_policy(
+    policy: &matric_inference::destination_policy::OutboundDestinationPolicy,
+    base_url: &str,
+) -> Result<matric_inference::discovery::DiscoveryResult, matric_inference::discovery::DiscoveryError>
+{
+    ModelDiscovery::via_policy(policy, base_url, DISCOVERY_TIMEOUT)
+        .await?
+        .discover_models()
+        .await
+}
+
+/// Discover installed Ollama models within `deadline`, directly (uncached).
+///
+/// Used where freshness is authoritative (selected-model validation). The
+/// deadline covers authorization (DNS) and the request. A policy denial,
+/// failure or timeout is `None`.
 async fn ollama_catalog(
     state: &AppState,
     registry: &ProviderRegistry,
     deadline: Duration,
 ) -> Option<matric_inference::discovery::DiscoveryResult> {
     let base_url = ollama_base_url(registry);
-    let attempt = async {
-        ModelDiscovery::via_policy(
-            &state.inference_destination_policy,
-            &base_url,
-            DISCOVERY_TIMEOUT,
-        )
-        .await?
-        .discover_models()
-        .await
-    };
+    let attempt = discover_ollama_via_policy(&state.inference_destination_policy, &base_url);
     match tokio::time::timeout(deadline, attempt).await {
         Ok(Ok(result)) => Some(result),
         Ok(Err(e)) => {
@@ -1583,6 +1595,77 @@ async fn ollama_catalog(
             None
         }
     }
+}
+
+/// Cache key and refresh closure for the registered Ollama endpoint. Every
+/// refresh re-authorizes the destination through the shared policy and keeps
+/// the byte cap and request deadlines of [`discover_ollama_via_policy`].
+fn ollama_cache_handle(
+    state: &AppState,
+    registry: &ProviderRegistry,
+) -> (CatalogKey, DiscoveryFetcher) {
+    let base_url = ollama_base_url(registry);
+    let key = CatalogKey::new("ollama", &base_url, None);
+    let policy = state.inference_destination_policy.clone();
+    let fetcher: DiscoveryFetcher = Arc::new(move || {
+        let policy = policy.clone();
+        let base_url = base_url.clone();
+        Box::pin(async move {
+            match discover_ollama_via_policy(&policy, &base_url).await {
+                Ok(result) => Some(result),
+                Err(e) => {
+                    let diagnostic = e.to_string();
+                    warn!(
+                        error_len = diagnostic.chars().count(),
+                        "Failed to discover Ollama models for chat"
+                    );
+                    None
+                }
+            }
+        })
+    });
+    (key, fetcher)
+}
+
+/// Ollama discovery through the shared single-flight cache, waiting at most
+/// `wait` when nothing is cached (the refresh keeps running in the background).
+async fn ollama_catalog_cached(
+    state: &AppState,
+    registry: &ProviderRegistry,
+    wait: Duration,
+) -> Option<Arc<matric_inference::discovery::DiscoveryResult>> {
+    let (key, fetcher) = ollama_cache_handle(state, registry);
+    state
+        .ollama_discovery_cache
+        .lookup(&key, fetcher, wait)
+        .await
+        .map(|snapshot| snapshot.result)
+}
+
+/// Fill the default Ollama target's discovery entry from the shared cache.
+///
+/// Never awaits: cached (fresh or stale) metadata is used, otherwise the target
+/// keeps its fallback description and a background refresh is triggered.
+fn enrich_default_target_from_cache(
+    state: &AppState,
+    registry: &ProviderRegistry,
+    target: &mut ChatTarget,
+) {
+    if target.provider_id != "ollama" || target.discovered.is_some() {
+        return;
+    }
+    let (key, fetcher) = ollama_cache_handle(state, registry);
+    target.discovered = state
+        .ollama_discovery_cache
+        .peek(&key, fetcher)
+        .and_then(|snapshot| {
+            snapshot
+                .result
+                .models
+                .iter()
+                .find(|m| m.name == target.model)
+                .cloned()
+        });
 }
 
 /// Provider-reported context for `model`, via the shared catalog.

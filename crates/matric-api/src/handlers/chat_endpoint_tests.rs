@@ -79,10 +79,21 @@ async fn openai_mock(models: Vec<(&'static str, usize)>) -> (SocketAddr, MockLog
     (serve(router).await, log)
 }
 
-/// Ollama mock answering `/api/tags` with `names`.
+/// Ollama mock answering `/api/tags` with `names` and `/api/chat` (sync and
+/// streaming) with fixed content.
 async fn ollama_mock(names: Vec<&'static str>) -> (SocketAddr, MockLog) {
+    ollama_mock_with_tags_delay(names, Duration::ZERO).await
+}
+
+/// [`ollama_mock`] whose `/api/tags` answers only after `tags_delay` (a hung
+/// discovery endpoint when large) while generation stays responsive.
+async fn ollama_mock_with_tags_delay(
+    names: Vec<&'static str>,
+    tags_delay: Duration,
+) -> (SocketAddr, MockLog) {
     let log = MockLog::default();
     let tags_log = log.clone();
+    let chat_log = log.clone();
     let body = serde_json::json!({
         "models": names
             .iter()
@@ -95,17 +106,38 @@ async fn ollama_mock(names: Vec<&'static str>) -> (SocketAddr, MockLog) {
             })
             .collect::<Vec<_>>()
     });
-    let router = Router::new().route(
-        "/api/tags",
-        get(move || {
-            let log = tags_log.clone();
-            let body = body.clone();
-            async move {
-                log.tags_hits.fetch_add(1, Ordering::SeqCst);
-                Json(body)
-            }
-        }),
-    );
+    let router = Router::new()
+        .route(
+            "/api/tags",
+            get(move || {
+                let log = tags_log.clone();
+                let body = body.clone();
+                async move {
+                    log.tags_hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(tags_delay).await;
+                    Json(body)
+                }
+            }),
+        )
+        .route(
+            "/api/chat",
+            post(move |Json(req): Json<serde_json::Value>| {
+                let log = chat_log.clone();
+                async move {
+                    log.chat_hits.fetch_add(1, Ordering::SeqCst);
+                    if req["stream"] == true {
+                        let lines = "{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"done\":false}\n{\"done\":true}\n";
+                        ([(header::CONTENT_TYPE, "application/x-ndjson")], lines).into_response()
+                    } else {
+                        Json(serde_json::json!({
+                            "message": {"role": "assistant", "content": "ok"},
+                            "done": true
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
     (serve(router).await, log)
 }
 
@@ -168,6 +200,15 @@ async fn state_with(
     state.chat_semaphore = Some(Arc::new(tokio::sync::Semaphore::new(4)));
     state.inference_available = Arc::new(std::sync::atomic::AtomicBool::new(true));
     state
+}
+
+/// The provider registry builds its Ollama generation backend from the process
+/// environment, so point the default backend at the owned mock explicitly.
+fn retarget_default_ollama_backend(state: &AppState, addr: SocketAddr, model: &str) {
+    let mut backend = matric_inference::OllamaBackend::new();
+    backend.set_gen_model(model.to_string());
+    backend.set_base_url(format!("http://{addr}"));
+    state.inference_runtime.write().unwrap().generation_backend = Some(Arc::new(backend));
 }
 
 fn closed_ollama() -> ProviderConfig {
@@ -653,21 +694,28 @@ async fn get_and_post_serialize_identical_model_info_for_discovered_ollama_model
 }
 
 #[tokio::test]
-async fn default_ollama_post_without_a_model_matches_its_get_entry() {
-    let (ollama, _) = ollama_mock(vec!["custom-local:1b"]).await;
+async fn default_ollama_post_without_a_model_matches_its_get_entry_when_the_cache_is_warm() {
+    let (ollama, log) = ollama_mock(vec!["custom-local:1b"]).await;
     let state = state_with(
         vec![provider("ollama", format!("http://{ollama}"), None, true)],
         "ollama",
         "custom-local:1b",
     )
     .await;
+    retarget_default_ollama_backend(&state, ollama, "custom-local:1b");
+    // GET warms the shared discovery cache.
     let (_, listed) = list(&state).await;
     let get_info = entry(&listed, "custom-local:1b");
     assert_eq!(get_info["family"], "testfam");
+    assert_eq!(log.tags_hits.load(Ordering::SeqCst), 1);
+
+    // Resolution alone never discovers.
     let runtime = ChatRuntimeSnapshot::capture(&state);
-    let target = resolve_chat_target(&state, &runtime, None)
+    let mut target = resolve_chat_target(&state, &runtime, None)
         .await
         .unwrap_or_else(|r| panic!("default rejected: {}", r.status()));
+    assert!(target.discovered.is_none());
+    enrich_default_target_from_cache(&state, &runtime.registry, &mut target);
     let info = resolved_model_info(
         &state,
         &ContextWindowConfig::from_env(),
@@ -675,6 +723,143 @@ async fn default_ollama_post_without_a_model_matches_its_get_entry() {
     )
     .await;
     assert_eq!(&serde_json::to_value(info).unwrap(), get_info);
+
+    // And the real sync POST handler agrees field for field, from the cache.
+    let (status, posted) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert_eq!(&posted["model_info"], get_info);
+    assert_eq!(
+        log.tags_hits.load(Ordering::SeqCst),
+        1,
+        "warm cache: no further discovery"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// W44-1: optional Ollama discovery never delays generation or holds a permit
+// ---------------------------------------------------------------------------
+
+/// Default Ollama backend whose `/api/tags` hangs far longer than any chat
+/// request should wait, with a single generation permit.
+async fn hung_tags_default_ollama() -> (AppState, MockLog) {
+    let (ollama, log) =
+        ollama_mock_with_tags_delay(vec!["custom-local:1b"], Duration::from_secs(30)).await;
+    let mut state = state_with(
+        vec![provider("ollama", format!("http://{ollama}"), None, true)],
+        "ollama",
+        "custom-local:1b",
+    )
+    .await;
+    retarget_default_ollama_backend(&state, ollama, "custom-local:1b");
+    state.chat_semaphore = Some(Arc::new(tokio::sync::Semaphore::new(1)));
+    (state, log)
+}
+
+async fn wait_for_hits(counter: &AtomicUsize, at_least: usize) {
+    for _ in 0..100 {
+        if counter.load(Ordering::SeqCst) >= at_least {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn no_model_sync_post_does_not_wait_on_a_hung_ollama_discovery() {
+    let (state, log) = hung_tags_default_ollama().await;
+    let permits = state.chat_semaphore.clone().unwrap();
+
+    let started = std::time::Instant::now();
+    let (status, posted) = sync_post(&state, None).await;
+    let elapsed = started.elapsed();
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "generation must not wait on the 5s discovery bound, took {elapsed:?}"
+    );
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+    // Cold cache: the fallback description, not discovery enrichment.
+    assert_eq!(posted["model_info"]["model"], "custom-local:1b");
+    assert_ne!(posted["model_info"]["family"], "testfam");
+
+    // A background refresh was triggered, is still hung, and holds no permit.
+    wait_for_hits(&log.tags_hits, 1).await;
+    assert_eq!(log.tags_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(permits.available_permits(), 1, "discovery holds no permit");
+
+    // The single permit is immediately reusable, and the hung refresh is
+    // shared (single flight) rather than repeated per request.
+    let started = std::time::Instant::now();
+    let (status, _) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(log.tags_hits.load(Ordering::SeqCst), 1, "single flight");
+}
+
+#[tokio::test]
+async fn no_model_stream_post_skips_discovery_entirely() {
+    let (state, log) = hung_tags_default_ollama().await;
+    let permits = state.chat_semaphore.clone().unwrap();
+
+    let started = std::time::Instant::now();
+    let status = stream_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "stream must start without discovery, took {:?}",
+        started.elapsed()
+    );
+    wait_for_hits(&log.chat_hits, 1).await;
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        log.tags_hits.load(Ordering::SeqCst),
+        0,
+        "no discovery at all"
+    );
+
+    // The stream task finishes and returns the permit.
+    for _ in 0..100 {
+        if permits.available_permits() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(permits.available_permits(), 1);
+}
+
+#[tokio::test]
+async fn no_model_sync_post_uses_cached_metadata_when_warm_and_never_awaits_a_refresh() {
+    let (state, log) = hung_tags_default_ollama().await;
+    let runtime = ChatRuntimeSnapshot::capture(&state);
+    // Warm the shared cache out of band with the mock's real answer by briefly
+    // seeding from a responsive endpoint under the same key.
+    let (key, _) = ollama_cache_handle(&state, &runtime.registry);
+    let (good, _) = ollama_mock(vec!["custom-local:1b"]).await;
+    let good_url = format!("http://{good}");
+    let policy = state.inference_destination_policy.clone();
+    let seed: matric_inference::chat_ollama_cache::DiscoveryFetcher = Arc::new(move || {
+        let policy = policy.clone();
+        let url = good_url.clone();
+        Box::pin(async move { discover_ollama_via_policy(&policy, &url).await.ok() })
+    });
+    assert!(state
+        .ollama_discovery_cache
+        .lookup(&key, seed, Duration::from_secs(5))
+        .await
+        .is_some());
+
+    let started = std::time::Instant::now();
+    let (status, posted) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(posted["model_info"]["family"], "testfam");
+    assert_eq!(posted["model_info"]["parameter_size"], "7B");
+    assert_eq!(
+        log.tags_hits.load(Ordering::SeqCst),
+        0,
+        "warm: the hung endpoint is never consulted"
+    );
 }
 
 // ---------------------------------------------------------------------------

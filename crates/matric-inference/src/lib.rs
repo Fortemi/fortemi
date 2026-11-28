@@ -36,6 +36,7 @@
 pub mod capabilities;
 pub mod chat_catalog;
 pub mod chat_context;
+pub mod chat_ollama_cache;
 pub mod circuit_breaker;
 pub mod config;
 pub mod destination_policy;

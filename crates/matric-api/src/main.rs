@@ -1372,6 +1372,9 @@ struct AppState {
     inference_breakers: Option<Arc<InferenceCircuitBreakerRegistry>>,
     /// Shared cache of provider model metadata for the chat model list (#1347).
     chat_model_catalog: Arc<matric_inference::chat_catalog::ProviderModelCatalog>,
+    /// Bounded single-flight cache of Ollama discovery shared by the chat model
+    /// list and the chat POST enrichment (#1347).
+    ollama_discovery_cache: Arc<matric_inference::chat_ollama_cache::OllamaDiscoveryCache>,
     /// Signed-release OIDC verifier and active-tenant lookup boundary.
     #[cfg(feature = "hosted-auth")]
     hosted_auth: Option<Arc<dyn HostedAuthenticator>>,
@@ -5206,6 +5209,9 @@ async fn main() -> anyhow::Result<()> {
         inference_breakers,
         chat_model_catalog: Arc::new(
             matric_inference::chat_catalog::ProviderModelCatalog::default(),
+        ),
+        ollama_discovery_cache: Arc::new(
+            matric_inference::chat_ollama_cache::OllamaDiscoveryCache::default(),
         ),
         #[cfg(feature = "hosted-auth")]
         hosted_auth,
@@ -74421,6 +74427,9 @@ not-json
             chat_model_catalog: Arc::new(
                 matric_inference::chat_catalog::ProviderModelCatalog::default(),
             ),
+            ollama_discovery_cache: Arc::new(
+                matric_inference::chat_ollama_cache::OllamaDiscoveryCache::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -81451,6 +81460,9 @@ not-json
             chat_model_catalog: Arc::new(
                 matric_inference::chat_catalog::ProviderModelCatalog::default(),
             ),
+            ollama_discovery_cache: Arc::new(
+                matric_inference::chat_ollama_cache::OllamaDiscoveryCache::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -83317,6 +83329,9 @@ not-json
             chat_model_catalog: Arc::new(
                 matric_inference::chat_catalog::ProviderModelCatalog::default(),
             ),
+            ollama_discovery_cache: Arc::new(
+                matric_inference::chat_ollama_cache::OllamaDiscoveryCache::default(),
+            ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
             #[cfg(feature = "hosted-auth")]
@@ -83686,6 +83701,9 @@ not-json
             inference_breakers: None,
             chat_model_catalog: Arc::new(
                 matric_inference::chat_catalog::ProviderModelCatalog::default(),
+            ),
+            ollama_discovery_cache: Arc::new(
+                matric_inference::chat_ollama_cache::OllamaDiscoveryCache::default(),
             ),
             #[cfg(feature = "hosted-auth")]
             auth_mode: AuthMode::Local,
