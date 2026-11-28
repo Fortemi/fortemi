@@ -21,6 +21,7 @@
 //! ```
 
 use crate::capabilities::{known_model_capabilities, Capability, ModelCapabilities, QualityTier};
+use crate::destination_policy::{DestinationSource, OutboundDestinationPolicy};
 use crate::hardware::{HardwareTier, OllamaSettings, SystemCapabilities};
 use crate::selector::ModelSelector;
 use serde::{Deserialize, Serialize};
@@ -319,6 +320,8 @@ pub struct ModelDiscovery {
     ollama_url: String,
     /// HTTP client.
     client: reqwest::Client,
+    /// Streaming cap on the `/api/tags` body.
+    max_body_bytes: usize,
 }
 
 impl ModelDiscovery {
@@ -337,7 +340,75 @@ impl ModelDiscovery {
                 .timeout(timeout)
                 .build()
                 .unwrap_or_default(),
+            max_body_bytes: crate::chat_context::ModelListLimits::default().max_body_bytes,
         }
+    }
+
+    /// Override the streaming byte cap for the `/api/tags` body.
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// Create a discovery service whose destination is authorized by the
+    /// outbound destination policy before any request is made.
+    ///
+    /// `raw_base_url` is the registered Ollama base URL. It is authorized now
+    /// with [`DestinationSource::OperatorConfiguration`] and the client is
+    /// built from the resulting
+    /// [`ApprovedDestination`](crate::destination_policy::ApprovedDestination):
+    /// DNS pinned to the approved answers, redirects and proxies disabled,
+    /// denied address classes refused. Operator-local destinations (such as a
+    /// community-profile localhost Ollama) stay allowed exactly as the policy
+    /// profile allows them. `timeout` bounds each request (connect through
+    /// body). A policy failure is `ConnectionFailed` carrying only the policy
+    /// reason code; no request is made.
+    pub async fn via_policy(
+        policy: &OutboundDestinationPolicy,
+        raw_base_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Self, DiscoveryError> {
+        Self::via_policy_with_resolver(policy, raw_base_url, timeout, |host, port| async move {
+            tokio::net::lookup_host((host.as_str(), port))
+                .await
+                .map(|answers| answers.collect::<Vec<_>>())
+        })
+        .await
+    }
+
+    /// [`Self::via_policy`] with an injectable DNS resolver (tests).
+    pub async fn via_policy_with_resolver<R, Fut>(
+        policy: &OutboundDestinationPolicy,
+        raw_base_url: &str,
+        timeout: std::time::Duration,
+        resolver: R,
+    ) -> Result<Self, DiscoveryError>
+    where
+        R: FnOnce(String, u16) -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>>,
+    {
+        let approved = policy
+            .authorize_with_resolver(
+                "ollama",
+                raw_base_url.trim_end_matches('/'),
+                DestinationSource::OperatorConfiguration,
+                resolver,
+            )
+            .await
+            .map_err(|e| {
+                DiscoveryError::ConnectionFailed(format!(
+                    "destination denied ({})",
+                    e.reason_code()
+                ))
+            })?;
+        let client = approved.build_client(timeout, false).map_err(|e| {
+            DiscoveryError::ConnectionFailed(format!("client build failed ({})", e.reason_code()))
+        })?;
+        Ok(Self {
+            ollama_url: approved.base_url().trim_end_matches('/').to_string(),
+            client,
+            max_body_bytes: crate::chat_context::ModelListLimits::default().max_body_bytes,
+        })
     }
 
     /// Create from environment.
@@ -349,7 +420,7 @@ impl ModelDiscovery {
 
     /// Discover available Ollama models.
     pub async fn discover_models(&self) -> Result<DiscoveryResult, DiscoveryError> {
-        let url = format!("{}/api/tags", self.ollama_url);
+        let url = format!("{}/api/tags", self.ollama_url.trim_end_matches('/'));
         let response = self
             .client
             .get(&url)
@@ -364,10 +435,26 @@ impl ModelDiscovery {
             )));
         }
 
-        let tags_response: OllamaTagsResponse = response
-            .json()
+        if response
+            .content_length()
+            .is_some_and(|len| len > self.max_body_bytes as u64)
+        {
+            return Err(DiscoveryError::ParseError(
+                "Ollama response exceeds the size limit".to_string(),
+            ));
+        }
+        let body = crate::chat_context::read_capped_body(response, self.max_body_bytes)
             .await
-            .map_err(|e| DiscoveryError::ParseError(e.to_string()))?;
+            .map_err(|e| match e {
+                crate::chat_context::BodyReadError::TooLarge => DiscoveryError::ParseError(
+                    "Ollama response exceeded the size limit".to_string(),
+                ),
+                crate::chat_context::BodyReadError::Unreadable => {
+                    DiscoveryError::ConnectionFailed("Ollama response could not be read".into())
+                }
+            })?;
+        let tags_response: OllamaTagsResponse =
+            serde_json::from_slice(&body).map_err(|e| DiscoveryError::ParseError(e.to_string()))?;
 
         let mut models = Vec::new();
         let mut embedding_models = Vec::new();
@@ -871,6 +958,150 @@ mod tests {
         assert!(env.contains("MATRIC_EMBED_MODEL=nomic-embed-text"));
         assert!(env.contains("MATRIC_GEN_MODEL=qwen2.5:14b"));
         assert!(env.contains("MATRIC_FAST_GEN_MODEL=llama3.1:8b"));
+    }
+
+    // ---- M1: discovery routed through the destination policy ---------------
+
+    fn tags_body() -> serde_json::Value {
+        serde_json::json!({"models": [{"name": "qwen3:8b", "size": 1}]})
+    }
+
+    fn community_policy() -> OutboundDestinationPolicy {
+        OutboundDestinationPolicy::new(false, None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn policy_discovery_keeps_operator_local_ollama_working() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tags_body()))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // Loopback http, as a community localhost Ollama is registered.
+        let discovery = ModelDiscovery::via_policy(
+            &community_policy(),
+            &format!("{}/", server.uri()),
+            DISCOVERY_TIMEOUT,
+        )
+        .await
+        .expect("loopback is allowed for operator configuration");
+        let result = discovery.discover_models().await.expect("tags");
+        assert_eq!(result.models[0].name, "qwen3:8b");
+    }
+
+    #[tokio::test]
+    async fn policy_discovery_does_not_follow_redirects() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let internal = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tags_body()))
+            .mount(&internal)
+            .await;
+        let ollama = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", format!("{}/api/tags", internal.uri())),
+            )
+            .mount(&ollama)
+            .await;
+        let discovery =
+            ModelDiscovery::via_policy(&community_policy(), &ollama.uri(), DISCOVERY_TIMEOUT)
+                .await
+                .unwrap();
+        assert!(matches!(
+            discovery.discover_models().await,
+            Err(DiscoveryError::ApiError(_))
+        ));
+        assert_eq!(ollama.received_requests().await.unwrap().len(), 1);
+        assert_eq!(
+            internal.received_requests().await.unwrap().len(),
+            0,
+            "the redirect target must never be contacted"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_discovery_denies_forbidden_addresses_without_a_request() {
+        use wiremock::MockServer;
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        // A name that starts resolving to the metadata address.
+        let denied: std::net::SocketAddr = format!("169.254.169.254:{port}").parse().unwrap();
+        let err = ModelDiscovery::via_policy_with_resolver(
+            &community_policy(),
+            &format!("http://ollama.rebind.test:{port}"),
+            DISCOVERY_TIMEOUT,
+            move |_, _| async move { Ok(vec![denied]) },
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, DiscoveryError::ConnectionFailed(_)));
+        // Mixed answers are denied as a whole, and an IP literal is checked too.
+        let mixed: Vec<std::net::SocketAddr> =
+            vec![format!("127.0.0.1:{port}").parse().unwrap(), denied];
+        assert!(ModelDiscovery::via_policy_with_resolver(
+            &community_policy(),
+            &format!("http://ollama.mixed.test:{port}"),
+            DISCOVERY_TIMEOUT,
+            move |_, _| async move { Ok(mixed) },
+        )
+        .await
+        .is_err());
+        assert!(ModelDiscovery::via_policy(
+            &community_policy(),
+            "http://169.254.169.254:11434",
+            DISCOVERY_TIMEOUT
+        )
+        .await
+        .is_err());
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn policy_discovery_caps_the_response_body() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let huge = "x".repeat(4 * 1024 * 1024 + 1);
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(huge))
+            .mount(&server)
+            .await;
+        // Default cap (same as the /models cap).
+        let discovery =
+            ModelDiscovery::via_policy(&community_policy(), &server.uri(), DISCOVERY_TIMEOUT)
+                .await
+                .unwrap();
+        let err = discovery.discover_models().await.unwrap_err();
+        assert!(
+            matches!(&err, DiscoveryError::ParseError(m) if m.contains("size limit")),
+            "{err:?}"
+        );
+
+        // A small explicit cap rejects a valid-but-large tag list.
+        let small = MockServer::start().await;
+        let names: Vec<_> = (0..200)
+            .map(|i| serde_json::json!({"name": format!("model-{i}"), "size": 1}))
+            .collect();
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"models": names})),
+            )
+            .mount(&small)
+            .await;
+        let capped =
+            ModelDiscovery::via_policy(&community_policy(), &small.uri(), DISCOVERY_TIMEOUT)
+                .await
+                .unwrap()
+                .with_max_body_bytes(1024);
+        assert!(capped.discover_models().await.is_err());
     }
 
     #[test]

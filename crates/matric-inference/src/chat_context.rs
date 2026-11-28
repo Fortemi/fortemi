@@ -402,6 +402,37 @@ pub async fn fetch_openai_compatible_models(
     .await
 }
 
+/// Why a capped body read stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyReadError {
+    /// The body exceeded the byte cap.
+    TooLarge,
+    /// The transport failed while reading the body.
+    Unreadable,
+}
+
+/// Read a response body, streaming, and stop as soon as it would exceed
+/// `max_bytes`. Enforced per chunk so a missing or false `Content-Length`
+/// cannot defeat the cap; shared by the `/models` and Ollama discovery paths.
+pub(crate) async fn read_capped_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(BodyReadError::TooLarge);
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(_) => return Err(BodyReadError::Unreadable),
+        }
+    }
+}
+
 /// Call `GET {base_url}/models` on an OpenAI-compatible provider.
 ///
 /// `base_url` is the provider base URL exactly as registered (the same value
@@ -425,7 +456,7 @@ pub async fn fetch_openai_compatible_models_with_limits(
     if let Some(key) = api_key {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let mut resp = match req.send().await {
+    let resp = match req.send().await {
         Ok(resp) => resp,
         Err(e) => {
             warn!(
@@ -449,23 +480,17 @@ pub async fn fetch_openai_compatible_models_with_limits(
         warn!("Provider model-list response exceeds the size limit");
         return None;
     }
-    let mut body: Vec<u8> = Vec::new();
-    loop {
-        match resp.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len().saturating_add(chunk.len()) > limits.max_body_bytes {
-                    warn!("Provider model-list response exceeded the size limit while streaming");
-                    return None;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                warn!("Provider model-list response body could not be read");
-                return None;
-            }
+    let body = match read_capped_body(resp, limits.max_body_bytes).await {
+        Ok(body) => body,
+        Err(BodyReadError::TooLarge) => {
+            warn!("Provider model-list response exceeded the size limit while streaming");
+            return None;
         }
-    }
+        Err(BodyReadError::Unreadable) => {
+            warn!("Provider model-list response body could not be read");
+            return None;
+        }
+    };
     let value = match serde_json::from_slice::<serde_json::Value>(&body) {
         Ok(value) => value,
         Err(_) => {

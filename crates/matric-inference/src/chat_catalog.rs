@@ -14,7 +14,8 @@
 //!   per key.
 //! - **Stale-while-revalidate**: an expired value is served immediately while
 //!   one background refresh runs.
-//! - **Stale-while-error**: if refreshes fail, the last good value is kept for
+//! - **Stale-while-error**: if refreshes fail (including an empty or dataless
+//!   success while a non-empty list is cached), the last good value is kept for
 //!   [`CatalogConfig::max_stale`], then dropped so callers fall back to the
 //!   registry/default tiers. Failures back off for
 //!   [`CatalogConfig::negative_ttl`] so a broken provider is not hammered.
@@ -273,11 +274,12 @@ impl ProviderModelCatalog {
         let deadline = self.config.refresh_deadline;
         tokio::spawn(async move {
             // A panicking or hung fetcher must never leave the slot in-flight.
-            let outcome = tokio::time::timeout(
-                deadline,
-                std::panic::AssertUnwindSafe(fetcher()).catch_unwind(),
-            )
-            .await;
+            // The closure is invoked inside the caught future, so a panic while
+            // *constructing* the fetch future is contained like one while polling it.
+            let fetch = async move { fetcher().await };
+            let outcome =
+                tokio::time::timeout(deadline, std::panic::AssertUnwindSafe(fetch).catch_unwind())
+                    .await;
             let models = match outcome {
                 Ok(Ok(models)) => models,
                 Ok(Err(_)) => {
@@ -292,6 +294,18 @@ impl ProviderModelCatalog {
             if let Ok(mut slots) = slots.lock() {
                 if let Some(slot) = slots.get_mut(&key) {
                     slot.inflight = None;
+                    // An empty (or dataless) success must not replace a good
+                    // non-empty snapshot: treat it as a failed refresh so the
+                    // stale value keeps being served until `max_stale`.
+                    let cached_non_empty =
+                        slot.value.as_ref().is_some_and(|v| !v.models.is_empty());
+                    let models = match models {
+                        Some(models) if models.is_empty() && cached_non_empty => {
+                            warn!("Provider model catalog refresh returned no models; keeping the cached list");
+                            None
+                        }
+                        other => other,
+                    };
                     match models {
                         Some(models) => {
                             slot.value = Some(CachedValue {
@@ -633,6 +647,60 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let ok = scripted(calls, Duration::ZERO, vec![Some(vec![entry("a", 3)])]);
         assert!(catalog.lookup(&key(), ok).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn panic_in_the_fetcher_constructor_is_a_failure_and_the_slot_recovers() {
+        let catalog = ProviderModelCatalog::new(cfg());
+        // Panics synchronously, before any future exists to catch.
+        let boom: ModelFetcher = Arc::new(|| -> ModelFetchFuture { panic!("constructor boom") });
+        assert!(catalog.lookup(&key(), boom).await.is_none());
+        tokio::time::sleep(Duration::from_millis(150)).await; // past the backoff
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ok = scripted(
+            calls.clone(),
+            Duration::ZERO,
+            vec![Some(vec![entry("a", 3)])],
+        );
+        let got = catalog.lookup(&key(), ok).await;
+        assert!(got.is_some(), "slot not pinned in-flight by the panic");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "recovery fetch ran");
+    }
+
+    #[tokio::test]
+    async fn empty_success_does_not_replace_a_cached_non_empty_snapshot() {
+        let catalog = ProviderModelCatalog::new(cfg());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let good = scripted(
+            calls.clone(),
+            Duration::ZERO,
+            vec![Some(vec![entry("a", 3)])],
+        );
+        let first = catalog.lookup(&key(), good).await.expect("first");
+        assert_eq!(first.models.len(), 1);
+
+        tokio::time::sleep(Duration::from_millis(120)).await; // fresh_ttl 80ms passed
+        let empty_calls = Arc::new(AtomicUsize::new(0));
+        // A 200 with `{}` / `{"data":[]}` parses to an empty list.
+        let empty = scripted(empty_calls.clone(), Duration::ZERO, vec![Some(Vec::new())]);
+        let stale = catalog.lookup(&key(), empty.clone()).await.expect("stale");
+        assert!(stale.stale);
+        tokio::time::sleep(Duration::from_millis(30)).await; // refresh finished
+        assert_eq!(empty_calls.load(Ordering::SeqCst), 1);
+
+        let after = catalog.lookup(&key(), empty).await.expect("still served");
+        assert_eq!(after.models.len(), 1, "empty success was not accepted");
+        assert_eq!(after.models[0].id, "a");
+        assert!(after.stale, "the old value is still stale, not freshened");
+    }
+
+    #[tokio::test]
+    async fn empty_success_is_accepted_when_nothing_non_empty_is_cached() {
+        let catalog = ProviderModelCatalog::new(cfg());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let empty = scripted(calls, Duration::ZERO, vec![Some(Vec::new())]);
+        let got = catalog.lookup(&key(), empty).await.expect("empty snapshot");
+        assert!(got.models.is_empty());
     }
 
     #[tokio::test]
