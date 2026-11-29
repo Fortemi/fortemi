@@ -3,7 +3,7 @@
   "producer_repository": "Fortemi/fortemi",
   "producer_commit": "external-delivery-pin",
   "asyncapi_path": "contracts/asyncapi/asyncapi.yaml",
-  "asyncapi_sha256": "abcce20dc9d8bcff713dc6b34f68fa810b94815cc566abe853075a68d2106083",
+  "asyncapi_sha256": "31b25fcfab07510e4f60cc82e08c09dcb58a305907d93e8b3e801d8856c824c1",
   "envelope_contract_revision": "1",
   "payload_revision": 1,
   "event_count": 48,
