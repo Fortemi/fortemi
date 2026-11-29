@@ -1,22 +1,22 @@
 {
   "artifact": "docker/seed-data/fortemi-docs.shard",
-  "byte_length": 3164435,
-  "generated_at": "2026-11-24T22:27:06.790637962Z",
+  "byte_length": 3173694,
+  "generated_at": "2026-11-29T19:46:12.392522483Z",
   "generator": "scripts/rebuild-docs-shard.sh",
   "manifest_version": "1.2.0",
-  "server_commit": "8b17274c37c2fa403d248998ffdc1f3126f6aaea",
-  "server_version": "2026.11.2",
-  "sha256": "9ceaa50d659cb71d2485f6d18b77aa682bb89c46d8f88affb9ffdaf4183b4d14",
-  "source_commit": "8b17274c37c2fa403d248998ffdc1f3126f6aaea",
+  "server_commit": "a040747b5a8f124b5260c0fc524a1bd50381681b",
+  "server_version": "2026.11.3",
+  "sha256": "04c25f82e5efd25c3139066d3b58dbf278cd534d4cb7c81392cdfe43b8fb368e",
+  "source_commit": "a040747b5a8f124b5260c0fc524a1bd50381681b",
   "server_artifact": {
     "kind": "native-binary",
     "name": "matric-api",
-    "sha256": "138c9fd2bfd07cb0a18f2a0408147d8e5c7b4b78fcf2c7a704c0977b90074fdb",
-    "version": "2026.11.2",
-    "revision": "8b17274c37c2fa403d248998ffdc1f3126f6aaea"
+    "sha256": "319508d83a0d38ce1951c679a15ceef5c2470edc1b43fae54a0fad5aa799e911",
+    "version": "2026.11.3",
+    "revision": "a040747b5a8f124b5260c0fc524a1bd50381681b"
   },
   "runtime_health": {
-    "version": "2026.11.2",
-    "git_sha": "8b17274c37c2fa403d248998ffdc1f3126f6aaea"
+    "version": "2026.11.3",
+    "git_sha": "a040747b5a8f124b5260c0fc524a1bd50381681b"
   }
 }
