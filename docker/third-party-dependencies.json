@@ -283,6 +283,23 @@
       "exception_owner": "Fortemi CI maintainers",
       "exception_reason": "The apt feed cannot be pinned by digest; retain HTTPS, signed-by fingerprint verification and exact pins docker-ce-cli=5:29.9.3-1~debian.12~bookworm and docker-buildx-plugin=0.38.1-1~debian.12~bookworm under Fortemi/fortemi#1237. The published fortemi-builder:latest still carries buildx 0.35.0 until the next release tag through build-builder.yaml; titan-host-runner, the only runner mapping matric-builder to that image, is inactive. The titan host buildx v0.30.1 upgrade remains tracked in roctinam/sysops#187.",
       "exception_expires": "2026-12-22"
+    },
+    {
+      "id": "pgdg-archive-postgis",
+      "url": "https://apt-archive.postgresql.org/pub/repos/apt",
+      "role": "bundle-runtime-and-ci-testdb-postgis",
+      "surface": "Dockerfile.bundle",
+      "verification": "HTTPS plus apt signed-by keyring /usr/local/share/keyrings/postgres.gpg.asc inherited from the digest-pinned pgvector base; also used in build/Dockerfile.testdb",
+      "key_fingerprint": "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8",
+      "version_policy": "bookworm-pgdg-archive main: postgresql-18-postgis-3=3.6.4+dfsg-2.pgdg12+1 and postgresql-18-postgis-3-scripts=3.6.4+dfsg-2.pgdg12+1 only; other archive packages have negative apt priority; remove the source and preferences after installation",
+      "sbom_evidence": "dpkg-query package inventory in the built bundle and testdb images; fresh builds and extension-load acceptance remain required under #1345",
+      "review_evidence": "docs/content/container-dependency-trust.md#pgdg-archive-feed-review-2026-11-28",
+      "reviewed_at": "2026-11-28",
+      "update_cadence_days": 30,
+      "rollback": "Restore the prior reviewed image digests; do not substitute PostGIS 3.7.0 on the PostgreSQL 18.4 base. Remove the archive exception only with the coordinated base/PostGIS update in #1344.",
+      "exception_owner": "Fortemi maintainers",
+      "exception_reason": "The official PGDG archive apt feed cannot be pinned by digest. Retain HTTPS, the inherited PGDG signed-by keyring and exact PostGIS 3.6.4 pins for #1345; #1344 is the coordinated base/PostGIS update and exit from this temporary exception.",
+      "exception_expires": "2026-12-28"
     }
   ],
   "internal_image_patterns": [

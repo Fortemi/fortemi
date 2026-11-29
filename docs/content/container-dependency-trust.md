@@ -415,3 +415,39 @@ No wheel, model or runtime was downloaded or executed, and no lock was regenerat
 This is a trust-inventory renewal, not a vulnerability scan or new platform/runtime
 qualification. Existing sidecar verification and release gates remain required;
 the 30-day review cadence is unchanged.
+
+## PGDG archive feed review (2026-11-28)
+
+The bundle and test database retain `postgresql-18-postgis-3` and
+`postgresql-18-postgis-3-scripts` at `3.6.4+dfsg-2.pgdg12+1`. The active
+`bookworm-pgdg` feed removed that revision, causing main CI 119954 to fail
+while building the bundle. PostGIS 3.7.0 fails to load on the digest-pinned
+PostgreSQL 18.4/pgvector base (Fortemi/fortemi#1345). The coordinated base
+and PostGIS update in Fortemi/fortemi#1344 is the exit from this exception.
+
+Following the operator's archive decision, both Dockerfiles temporarily add
+PGDG's official [archive feed](https://apt-archive.postgresql.org/pub/repos/apt)
+with suite `bookworm-pgdg-archive` and component `main`, over HTTPS. They reuse
+the base image's `/usr/local/share/keyrings/postgres.gpg.asc` through apt
+`signed-by`; the PGDG key fingerprint is
+`B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8`. No new signing key or trust root
+is introduced. The base-image source configuration was recorded in the prior
+#1345 apt-policy evidence; the locally installed PGDG public key confirms the
+fingerprint. The review uses the operator-supplied archive/package finding;
+it does not claim a fresh online signature or package-availability check.
+
+APT preferences give the two named packages at the exact `POSTGIS_VERSION`
+priority 990 and all other archive candidates priority -1. The existing
+`=${POSTGIS_VERSION}` install arguments remain mandatory. Dependencies continue
+to resolve from existing sources. Each install removes the temporary archive
+source, preferences and apt lists in the same layer, including the bundle's
+optional PostGIS path. The feed exception expires on **2026-12-28**, with a
+30-day review cadence. Roll back to prior reviewed image digests if acceptance
+fails; never replace the pin with 3.7.0 on this base.
+
+Local acceptance covers the dependency inventory, bundle exposure, Buildx and
+Docker daemon guidance policies, documentation shard baseline freshness and
+hosted-strict documentation contract. Root must still verify signed archive
+metadata, amd64/arm64 package resolution (including the scripts package),
+bundle/testdb builds, and PostGIS extension loading on the pinned base. This
+review does not claim fresh SBOM, vulnerability or runtime qualification.
