@@ -7,6 +7,18 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
 
 ## [Unreleased]
 
+## [2026.11.3] - 2026-11-29
+
+### Highlights
+
+| What Changed | Why You Care |
+|--------------|--------------|
+| Chat model list never reports `context_window: 0` (#1347) | HotM and other clients no longer drop OpenAI-compatible and llama.cpp models, so the model picker is no longer empty |
+| New `kind` and `context_window_source` fields on chat model entries | Clients can tell chat from embedding models and see whether a window is confirmed or estimated |
+| Optional `MATRIC_CHAT_CONTEXT_WINDOWS` and `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW` | Set exact per-model windows when the heuristic default is wrong; no action is needed otherwise |
+| PostGIS 3.6.4 resolved from the PGDG archive with an exact apt pin (#1345, #1344) | Bundle and test database images build again after apt.postgresql.org dropped 3.6.4; PostGIS stays on 3.6.4 because 3.7.0 does not load on the pinned pgvector base |
+| Container input and Python sidecar lock reviews renewed | Trust inventory reviews are current to 2026-11-28; no pins changed |
+
 ### Fixed
 
 - `GET /api/v1/chat/models` no longer reports `context_window: 0` for a configured
@@ -32,6 +44,7 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
 - Model `kind` uses the configured generation role or a known capability before a
   case-insensitive name heuristic, and embedding-only models are excluded for every
   provider.
+- Resolve the pinned PostGIS 3.6.4 (`3.6.4+dfsg-2.pgdg12+1`) in `Dockerfile.bundle` and `build/Dockerfile.testdb` from the PGDG archive (`https://apt-archive.postgresql.org`, suite `bookworm-pgdg-archive`), because the active `bookworm-pgdg` feed removed that revision and the bundle build failed (#1345). The archive reuses the base image's `signed-by` PGDG keyring (fingerprint `B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8`); apt preferences give only `postgresql-18-postgis-3` and `postgresql-18-postgis-3-scripts` at the exact version priority 990 and every other archive candidate priority -1. The archive source and preferences are removed in the same layer. The test database image also installs `ca-certificates` first, since the archive is HTTPS-only. PostGIS stays on 3.6.4 because 3.7.0 fails to load on the digest-pinned PostgreSQL 18.4/pgvector base (#1345); the coordinated base and PostGIS update is tracked in #1344. The feed exception expires 2026-12-28 (`docs/content/container-dependency-trust.md`).
 
 ### Added
 
@@ -47,6 +60,14 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
   and provider-qualified (`ollama:name`, `llamacpp:name`) otherwise, so a listed
   slug always routes to the provider that reported it. Previously Ollama slugs were
   always bare, which misrouted when another provider was the default.
+- Renew the retained container input reviews (eleven image entries last reviewed 2026-10-28) against their recorded origins, with registry manifests fetched read-only by digest and tag and a value-free receipt in `docs/evidence/container-dependency-review-20261128/`. Every pin still matches its immutable digest; seven mutable tags now resolve to newer upstream builds, and moving any pin is separate work. Renew the retained Python sidecar lock reviews (`docs/evidence/python-sidecar-review-20261128/`); requirements and lock hashes are unchanged. Neither review is a vulnerability scan or runtime qualification.
+
+### Upgrade notes
+
+- No new migrations. `git diff --stat v2026.11.2..HEAD -- migrations` is empty.
+- Chat model list: `GET /api/v1/chat/models` now returns `kind` and `context_window_source` per entry, lists each non-Ollama provider's configured generation model, and no longer returns 503 when Ollama is unreachable but another provider is configured. Slugs are bare for the default provider and provider-qualified otherwise; clients should use the listed slug as is.
+- Two optional environment variables, both unset by default: `MATRIC_CHAT_CONTEXT_WINDOWS` (comma-separated `model=tokens` overrides) and `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW` (default `8192`). Existing deployments need no change.
+- Images built from this release fetch the two PostGIS packages from the PGDG archive during the build; builds need HTTPS access to `apt-archive.postgresql.org`.
 
 ## [2026.11.2] - 2026-11-24
 
@@ -3731,7 +3752,8 @@ This project uses **CalVer** (Calendar Versioning):
 
 Tags use `v` prefix: `v2026.1.0`
 
-[Unreleased]: https://github.com/fortemi/fortemi/compare/v2026.11.2...HEAD
+[Unreleased]: https://github.com/fortemi/fortemi/compare/v2026.11.3...HEAD
+[2026.11.3]: https://github.com/fortemi/fortemi/compare/v2026.11.2...v2026.11.3
 [2026.11.2]: https://github.com/fortemi/fortemi/compare/v2026.11.1...v2026.11.2
 [2026.11.1]: https://github.com/fortemi/fortemi/compare/v2026.10.14...v2026.11.1
 [2026.10.14]: https://github.com/fortemi/fortemi/compare/v2026.10.12...v2026.10.14
