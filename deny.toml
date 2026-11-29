@@ -56,6 +56,14 @@ ignore = [
     # the sqlx chrono feature; replacement is a workspace type migration.
     # Tracked in fortemi/fortemi#1349. Owner: maintainers. Expiry: 2026-12-22.
     "RUSTSEC-2026-0543",
+
+    # RUSTSEC-2026-0620 (curve25519-dalek 4.1.3, AVX-512 backend scalar
+    # multiplication bug). Not reachable: matric-crypto uses it only through
+    # x25519-dalek, whose x-only multiplication the advisory lists as unaffected,
+    # and on 4.1.3 the AVX-512 backend is selected only by nightly builds; all
+    # builds use stable rustc 1.92. Upgrade to x25519-dalek 3 / curve25519-dalek
+    # 5.1 is tracked in fortemi/fortemi#1352. Owner: maintainers. Expiry: 2026-12-29.
+    "RUSTSEC-2026-0620",
 ]
 
 # ===========================================================================

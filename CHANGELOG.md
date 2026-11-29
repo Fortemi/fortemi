@@ -62,6 +62,10 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
   always bare, which misrouted when another provider was the default.
 - Renew the retained container input reviews (eleven image entries last reviewed 2026-10-28) against their recorded origins, with registry manifests fetched read-only by digest and tag and a value-free receipt in `docs/evidence/container-dependency-review-20261128/`. Every pin still matches its immutable digest; seven mutable tags now resolve to newer upstream builds, and moving any pin is separate work. Renew the retained Python sidecar lock reviews (`docs/evidence/python-sidecar-review-20261128/`); requirements and lock hashes are unchanged. Neither review is a vulnerability scan or runtime qualification.
 
+### Security
+
+- Add a documented 30-day ignore for RUSTSEC-2026-0620 (`curve25519-dalek` 4.1.3, a scalar multiplication bug in the AVX-512 backend) to `deny.toml` and `.cargo/audit.toml` (the auth-consumer lockfile does not contain the crate). Fortemi is not affected: `matric-crypto` uses the crate only through `x25519-dalek`, whose x-only multiplication the advisory lists as unaffected, and on 4.1.3 the AVX-512 backend is selected only by nightly builds, while every Fortemi build uses stable rustc 1.92. The upgrade to `x25519-dalek` 3 and `curve25519-dalek` 5.1 is tracked in Fortemi/fortemi#1352; the ignore expires 2026-12-29.
+
 ### Upgrade notes
 
 - No new migrations. `git diff --stat v2026.11.2..HEAD -- migrations` is empty.
