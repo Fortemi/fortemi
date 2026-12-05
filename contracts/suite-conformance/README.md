@@ -25,11 +25,16 @@ Fortemi remains the schema, API, compatibility, and runtime authority.
 `@fortemi/core` is a reusable conformance consumer, and HotM is an application
 consumer; neither consumer publishes independent server policy.
 
-Each platform run owns its database lifecycle: the Linux cells use the pinned
-test database image and the macOS cell uses native Homebrew PostgreSQL 18. All
-three recreate the database, including the required extension baseline,
-between authority tests, React/core, and HotM. No participant inherits
-another participant's test data or background workers.
+Each platform run owns its database lifecycle. Both Linux cells build the
+pinned test database recipe from the exact workflow orchestrator revision, not
+from the historical application runtime checkout. Linux x86_64 includes
+`testdb-fixture.txt` in its uploaded output: source and input hashes before the
+build, image ID after the build, and PostgreSQL and PostGIS package versions after
+database readiness. This is fixture evidence, not a platform pass. The macOS
+cell uses native Homebrew PostgreSQL 18. All three recreate the database,
+including the required extension baseline, between authority tests, React/core,
+and HotM. No participant inherits another participant's test data or background
+workers.
 
 Run:
 

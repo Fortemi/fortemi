@@ -162,7 +162,7 @@ provision_database() {
     return
   fi
 
-  local image port password ready
+  local image port password ready fixture_context fixture_evidence fixture_image_id
   command -v docker >/dev/null 2>&1 || {
     echo "docker is required to provision the isolated suite database" >&2
     exit 2
@@ -174,8 +174,17 @@ provision_database() {
   port="$(find_port)"
   password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 
-  docker build -q -f "$AUTHORITY_DIR/build/Dockerfile.testdb" \
-    -t "$image" "$AUTHORITY_DIR" >/dev/null
+  # Match the Linux arm64 fixture owner: provisions come from the exact
+  # orchestrator revision, not the older authority runtime being tested.
+  # Extract only committed build inputs; do not patch the runtime checkout.
+  fixture_context="$WORK_DIR/testdb-context"
+  fixture_evidence="$OUTPUT_DIR/testdb-fixture.txt"
+  bash "$ORCHESTRATOR_ROOT/scripts/ci/stage-suite-testdb-fixture.sh" \
+    "$ORCHESTRATOR_ROOT" "$fixture_context" > "$fixture_evidence"
+  docker build -q -f "$fixture_context/build/Dockerfile.testdb" \
+    -t "$image" "$fixture_context" >/dev/null
+  fixture_image_id="$(docker image inspect "$image" --format '{{.Id}}')"
+  printf 'image_id=%s\n' "$fixture_image_id" >> "$fixture_evidence"
   docker rm -f "$DB_CONTAINER" >/dev/null 2>&1 || true
   docker run -d --name "$DB_CONTAINER" \
     -p "127.0.0.1:${port}:5432" \
@@ -207,6 +216,9 @@ provision_database() {
   SUITE_DB_VERSION="$(
     docker exec "$DB_CONTAINER" postgres --version | sed 's/^postgres (PostgreSQL) //'
   )"
+  printf 'postgres_version=%s\n' "$SUITE_DB_VERSION" >> "$fixture_evidence"
+  docker exec "$DB_CONTAINER" dpkg-query -W \
+    postgresql-18-postgis-3 postgresql-18-postgis-3-scripts >> "$fixture_evidence"
   SUITE_DB_EXTENSIONS="$(
     docker exec "$DB_CONTAINER" psql -At -U matric -d matric_suite \
       -c "SELECT string_agg(extname, ',' ORDER BY extname) FROM pg_extension"
