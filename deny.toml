@@ -21,15 +21,6 @@ yanked = "deny"
 # Advisory IDs are kept in sync with .cargo/audit.toml. Exact yanked-package
 # exceptions live only here. Every entry must document rationale and expiry.
 ignore = [
-    # multer 3.1.0 requires spin ^0.9, for which 0.9.8 is the only published
-    # release. It was yanked upstream without a replacement in that compatible
-    # series. This is a package-policy warning, not a RustSec vulnerability;
-    # cargo-audit continues to fail on security advisories independently.
-    # Remove when axum/multer accepts spin >=0.10.
-    # Follow-up: #1230 (#1221(b)); only spin 0.9.8 is exempt.
-    # Owner: maintainers. Expiry: 2026-11-16 (renewed 2026-10-17; <=30 days).
-    "spin@0.9.8",
-
     # quick-xml 0.31.0 DoS advisories (RUSTSEC-2026-0194 quadratic attribute
     # check, RUSTSEC-2026-0195 unbounded NsReader allocation). Runtime-reachable
     # via calamine spreadsheet parsing; no calamine release on the fixed
