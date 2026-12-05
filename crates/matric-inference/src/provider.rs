@@ -439,6 +439,7 @@ impl ProviderRegistry {
             #[cfg(feature = "ollama")]
             "ollama" => {
                 let mut backend = crate::OllamaBackend::from_env();
+                backend.set_base_url(config.base_url.clone());
                 backend.set_gen_model(parsed.model);
                 Ok(Box::new(backend))
             }

@@ -31,6 +31,7 @@ use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
 use matric_inference::chat_ollama_cache::DiscoveryFetcher;
+use matric_inference::destination_policy::DestinationSource;
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
 use matric_inference::provider::ProviderConfig;
@@ -612,26 +613,65 @@ async fn resolve_chat_target(
     let parsed = registry.parse_slug(slug);
     let mut role = configured_role(runtime, &parsed.provider_id, &parsed.model);
     let mut discovered = None;
-    if parsed.provider_id == "ollama" {
+    let provider = registry.get_provider(&parsed.provider_id);
+    let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" {
+        let provider = provider
+            .filter(|p| {
+                p.capabilities
+                    .contains(&matric_inference::ProviderCapability::Generation)
+            })
+            .ok_or_else(chat_model_unavailable)?;
+        // Discovery can fail on a healthy generation endpoint, but an absent
+        // catalog must not let generation bypass destination authorization.
+        let backend =
+            approved_ollama_chat_backend(state, registry, provider, &parsed.model).await?;
         (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
-    }
-    let backend: Arc<dyn GenerationBackend> = match registry.resolve_generation_boxed(slug) {
-        Ok(backend) => Arc::from(backend),
-        Err(_) => {
-            return Err(
-                ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response(),
-            )
-        }
+        Arc::from(backend)
+    } else {
+        Arc::from(
+            registry
+                .resolve_generation_boxed(slug)
+                .map_err(|_| chat_model_unavailable())?,
+        )
     };
     Ok(ChatTarget {
         backend,
-        provider: registry.get_provider(&parsed.provider_id).cloned(),
+        provider: provider.cloned(),
         provider_id: parsed.provider_id,
         model: parsed.model,
         role,
         default_provider,
         discovered,
     })
+}
+
+fn chat_model_unavailable() -> Response {
+    ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response()
+}
+
+async fn approved_ollama_chat_backend(
+    state: &AppState,
+    registry: &ProviderRegistry,
+    provider: &ProviderConfig,
+    model: &str,
+) -> Result<Box<dyn GenerationBackend>, Response> {
+    let approved = tokio::time::timeout(
+        DISCOVERY_TIMEOUT,
+        state.inference_destination_policy.authorize(
+            &provider.id,
+            &provider.base_url,
+            DestinationSource::OperatorConfiguration,
+        ),
+    )
+    .await
+    .map_err(|_| chat_model_unavailable())?
+    .map_err(|_| chat_model_unavailable())?;
+    let client = approved
+        .build_client(provider.timeout, false)
+        .map_err(|_| chat_model_unavailable())?;
+    registry
+        .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
+        .map_err(|_| chat_model_unavailable())
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is

@@ -202,15 +202,6 @@ async fn state_with(
     state
 }
 
-/// The provider registry builds its Ollama generation backend from the process
-/// environment, so point the default backend at the owned mock explicitly.
-fn retarget_default_ollama_backend(state: &AppState, addr: SocketAddr, model: &str) {
-    let mut backend = matric_inference::OllamaBackend::new();
-    backend.set_gen_model(model.to_string());
-    backend.set_base_url(format!("http://{addr}"));
-    state.inference_runtime.write().unwrap().generation_backend = Some(Arc::new(backend));
-}
-
 fn closed_ollama() -> ProviderConfig {
     // Port 1 refuses connections immediately: discovery fails fast.
     provider("ollama", "http://127.0.0.1:1".to_string(), None, false)
@@ -587,12 +578,6 @@ async fn every_advertised_slug_is_accepted_by_sync_and_stream_post() {
             target_status(&state, slug).await.is_ok(),
             "{slug} rejected by validation"
         );
-        // Generation is mocked only for the OpenAI-compatible providers; the
-        // Ollama backend would use the process environment, so it is covered at
-        // the resolution level above rather than by a live POST.
-        if slug.starts_with("ollama:") {
-            continue;
-        }
         let (post_status, body) = sync_post(&state, Some(slug)).await;
         assert_eq!(post_status, StatusCode::OK, "sync POST {slug}: {body}");
         assert_eq!(
@@ -702,7 +687,6 @@ async fn default_ollama_post_without_a_model_matches_its_get_entry_when_the_cach
         "custom-local:1b",
     )
     .await;
-    retarget_default_ollama_backend(&state, ollama, "custom-local:1b");
     // GET warms the shared discovery cache.
     let (_, listed) = list(&state).await;
     let get_info = entry(&listed, "custom-local:1b");
@@ -750,7 +734,6 @@ async fn hung_tags_default_ollama() -> (AppState, MockLog) {
         "custom-local:1b",
     )
     .await;
-    retarget_default_ollama_backend(&state, ollama, "custom-local:1b");
     state.chat_semaphore = Some(Arc::new(tokio::sync::Semaphore::new(1)));
     (state, log)
 }
@@ -1278,6 +1261,10 @@ async fn list_and_validation_refuse_an_ollama_destination_the_policy_denies() {
     assert!(ollama_catalog(&state, &runtime.registry, DISCOVERY_TIMEOUT)
         .await
         .is_none());
+    assert_eq!(
+        target_status(&state, "ollama:some-model").await,
+        Err(StatusCode::BAD_REQUEST)
+    );
     assert!(
         started.elapsed() < Duration::from_secs(2),
         "denied before any connection, took {:?}",
@@ -1377,6 +1364,47 @@ async fn stream_done_frame(state: &AppState, model: Option<&str>) -> serde_json:
         }
     }
     panic!("no done frame in {text}");
+}
+
+#[tokio::test]
+async fn selected_ollama_chat_uses_the_registered_endpoint_after_runtime_swap() {
+    let (first_addr, first_log) = ollama_mock(vec!["custom-local:1b"]).await;
+    let (second_addr, second_log) = ollama_mock(vec!["custom-local:1b"]).await;
+    let state = state_with(
+        vec![provider(
+            "ollama",
+            format!("http://{first_addr}"),
+            None,
+            true,
+        )],
+        "ollama",
+        "custom-local:1b",
+    )
+    .await;
+    let (status, body) = sync_post(&state, Some("ollama:custom-local:1b")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"][0]["content"], "ok");
+
+    let mut registry = ProviderRegistry::new("ollama".to_string());
+    registry.register(provider(
+        "ollama",
+        format!("http://{second_addr}"),
+        None,
+        true,
+    ));
+    let backend = registry
+        .resolve_generation_boxed("ollama:custom-local:1b")
+        .expect("swapped backend");
+    *state.inference_runtime.write().unwrap() = InferenceRuntime {
+        generation_backend: Some(Arc::from(backend)),
+        provider_registry: Arc::new(registry),
+    };
+
+    let done = stream_done_frame(&state, Some("ollama:custom-local:1b")).await;
+    assert_eq!(done["model"], "custom-local:1b");
+    assert_eq!(done["finish_reason"], "stop");
+    assert_eq!(first_log.chat_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_log.chat_hits.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
