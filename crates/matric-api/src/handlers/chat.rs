@@ -623,8 +623,9 @@ async fn resolve_chat_target(
             .ok_or_else(chat_model_unavailable)?;
         // Discovery can fail on a healthy generation endpoint, but an absent
         // catalog must not let generation bypass destination authorization.
-        let backend =
-            approved_ollama_chat_backend(state, registry, provider, &parsed.model).await?;
+        let backend = approved_ollama_chat_backend(state, registry, provider, &parsed.model)
+            .await
+            .map_err(|_| chat_model_unavailable())?;
         (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
         Arc::from(backend)
     } else {
@@ -649,12 +650,14 @@ fn chat_model_unavailable() -> Response {
     ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response()
 }
 
+struct ChatModelUnavailable;
+
 async fn approved_ollama_chat_backend(
     state: &AppState,
     registry: &ProviderRegistry,
     provider: &ProviderConfig,
     model: &str,
-) -> Result<Box<dyn GenerationBackend>, Response> {
+) -> Result<Box<dyn GenerationBackend>, ChatModelUnavailable> {
     let approved = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
         state.inference_destination_policy.authorize(
@@ -664,14 +667,14 @@ async fn approved_ollama_chat_backend(
         ),
     )
     .await
-    .map_err(|_| chat_model_unavailable())?
-    .map_err(|_| chat_model_unavailable())?;
+    .map_err(|_| ChatModelUnavailable)?
+    .map_err(|_| ChatModelUnavailable)?;
     let client = approved
         .build_client(provider.timeout, false)
-        .map_err(|_| chat_model_unavailable())?;
+        .map_err(|_| ChatModelUnavailable)?;
     registry
         .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
-        .map_err(|_| chat_model_unavailable())
+        .map_err(|_| ChatModelUnavailable)
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is
