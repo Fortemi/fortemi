@@ -53,6 +53,19 @@ system and is tracked separately by
 [Fortemi #1096](https://git.integrolabs.net/Fortemi/fortemi/issues/1096).
 Architectures outside the exact matrix are not separately claimed.
 
+## Branch validation and release handoff
+
+An exact-source branch dispatch of `suite-platform-contract.yml` can collect
+platform and aggregate receipts but cannot hand off to documentation deployment.
+That handoff requires a successful version-tag dispatch. A branch result applies
+to the tested orchestrator and pinned participants, not a published tag.
+
+Before dispatching, confirm runner ownership and provisioning. The matrix still
+uses the existing Mutsu Colima lifecycle (including fixed-profile cleanup) and
+can install host prerequisites on its Linux and macOS runners. The deployment
+guard does not isolate those operations. Do not dispatch on a shared runner
+without an approved disposable fixture and prerequisite plan.
+
 ## Historical delivered evidence
 
 [Gitea run 6393](https://git.integrolabs.net/Fortemi/fortemi/actions/runs/6393)

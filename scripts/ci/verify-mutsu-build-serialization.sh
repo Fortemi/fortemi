@@ -72,6 +72,15 @@ grep -qF "handoff-suite:" "$sidecar_workflow"
 grep -qF "actions/workflows/suite-platform-contract.yml/dispatches" "$sidecar_workflow"
 grep -qF "handoff-docsite:" "$suite_workflow"
 grep -qF "actions/workflows/docsite-deploy.yml/dispatches" "$suite_workflow"
+suite_docs_if="$(awk '
+  /^  handoff-docsite:/ { in_job = 1; next }
+  /^  [a-zA-Z0-9_-]+:/ { in_job = 0 }
+  in_job && /^    if:/ { print }
+' "$suite_workflow")"
+if [[ "$suite_docs_if" != "    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/v') && needs.aggregate.result == 'success'" ]]; then
+  echo "Suite docs handoff must require a version-tag dispatch and a passing aggregate" >&2
+  exit 1
+fi
 
 for manually_chained in "$test_workflow" "$sidecar_workflow" "$suite_workflow" "$docsite_build" "$docsite_deploy"; do
   if grep -qE '^  push:' "$manually_chained"; then
