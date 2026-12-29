@@ -2,7 +2,7 @@
   "schema": 1,
   "release": "v2026.11.3",
   "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
-  "source_sha256": "0fd2985da2ed1a5b3d4d6ff78ce72028c96a1891bd2e04161883a07e1d6fba93",
+  "source_sha256": "dcb1392209df914c980a33d32578cd51ba9e324d00db5f9f163c01486711f3a0",
   "controls": {
     "chat-discovery-destination": {
       "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",
@@ -115,24 +115,27 @@
       ]
     },
     "dependency-policy": {
-      "requirement": "Review third-party image and feed exceptions, run RustSec and cargo-deny, and constrain ZIP dependencies.",
-      "sources": ["docs/releases/v2026.11.3-announcement.md", "docker/third-party-dependencies.json", ".cargo/audit.toml", "deny.toml"],
+      "requirement": "Review third-party image and feed exceptions, enforce RustSec exception scope and expiry, run cargo-audit and cargo-deny, and constrain ZIP dependencies.",
+      "sources": ["docs/releases/v2026.11.3-announcement.md", "docker/third-party-dependencies.json", ".cargo/advisory-exceptions.toml", ".cargo/audit.toml", "deny.toml", "tests/fortemi-auth-consumer/deny.toml"],
       "profiles": ["container", "rust-workspace"],
       "implementation": [
         "scripts/ci/verify-third-party-dependencies.py#validate_review",
+        "scripts/ci/advisory-exception-guard.py#check_exception",
         "scripts/ci/zip-exception-guard.py#check_data"
       ],
       "tests": [
         "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_current_repository_passes",
+        "scripts/ci/test_advisory_exception_guard.py#AdvisoryGuardTests.test_inventory_and_scanner_parity",
         "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_current_zip9_only_passes"
       ],
       "negative_tests": [
         "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_stale_review_and_expired_exception_are_rejected",
+        "scripts/ci/test_advisory_exception_guard.py#AdvisoryGuardTests.test_exclusive_expiry_and_warning_boundaries",
         "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_unapproved_zip_versions_fail"
       ],
       "jobs": ["lint", "audit", "deny"],
       "gaps": [
-        {"status": "unsupported", "owner": "#1357", "reason": "The release audit allowlist stores RustSec expiry in comments. The ZIP guard cannot enforce those dates."},
+        {"status": "unsupported", "owner": "#1357", "reason": "v2026.11.3 recorded RustSec expiry only in comments. PR #1392 resolved #1357 on main by enforcing the exception inventory. Renewed exceptions expire at 00:00 UTC on 2027-01-12 for rsa, libsqlite3-sys and pin-utils and on 2027-01-26 for chrono. The curve25519-dalek exception was dropped after #1352."},
         {"status": "unverified", "owner": "#1364", "reason": "The historical lint result cannot renew the Keycloak image review."},
         {"status": "unverified", "owner": "#1365", "reason": "The Docker builder feed exception requires a current disposition."}
       ]
