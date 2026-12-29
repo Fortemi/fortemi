@@ -194,11 +194,12 @@ async fn state_with(
         .resolve_generation_boxed(&format!("{default_id}:{default_model}"))
         .expect("default backend");
     state.inference_runtime = Arc::new(std::sync::RwLock::new(InferenceRuntime {
+        backend_generation: 0,
+        default_available: Some(true),
         generation_backend: Some(Arc::from(backend)),
         provider_registry: Arc::new(registry),
     }));
     state.chat_semaphore = Some(Arc::new(tokio::sync::Semaphore::new(4)));
-    state.inference_available = Arc::new(std::sync::atomic::AtomicBool::new(true));
     state
 }
 
@@ -501,6 +502,98 @@ async fn matrix_state() -> (AppState, String) {
     )
     .await;
     (state, openai_model)
+}
+
+#[tokio::test]
+async fn sync_and_stream_use_healthy_alternative_when_default_is_unavailable() {
+    let (ollama, log) = ollama_mock(vec!["qwen3:8b"]).await;
+    let state = state_with(
+        vec![
+            provider("ollama", format!("http://{ollama}"), None, false),
+            provider("llamacpp", "http://127.0.0.1:1/v1".into(), None, true),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    let probe = state.inference_runtime.read().unwrap().probe();
+    assert_eq!(probe.check(&state.inference_runtime).await, Some(false));
+
+    for model in [None, Some("proxy-model"), Some("llamacpp:proxy-model")] {
+        assert_eq!(
+            sync_post(&state, model).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            stream_post(&state, model).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    let slug = "ollama:qwen3:8b";
+    let (status, body) = sync_post(&state, Some(slug)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model_info"]["model"], slug);
+    assert_eq!(body["messages"][0]["content"], "ok");
+    let done = stream_done_frame(&state, Some(slug)).await;
+    assert_eq!(done["model"], slug);
+    assert_eq!(done["finish_reason"], "stop");
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        sync_post(&state, None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn sync_and_stream_can_select_openai_without_a_default_backend() {
+    let (openai, _) = openai_mock(vec![("other", 8192)]).await;
+    let state = state_with(
+        vec![
+            closed_ollama(),
+            provider("openai", format!("http://{openai}/v1"), Some("k"), false),
+        ],
+        "ollama",
+        "default",
+    )
+    .await;
+    state.replace_generation_backend(None, state.provider_registry());
+    let slug = "openai:other";
+    let (status, body) = sync_post(&state, Some(slug)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model_info"]["model"], slug);
+    assert_eq!(stream_post(&state, Some(slug)).await, StatusCode::OK);
+    assert_eq!(
+        stream_post(&state, None).await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn sync_and_stream_reject_unreachable_alternatives_with_healthy_default() {
+    let (llama, log) = openai_mock(vec![("proxy-model", 8192)]).await;
+    let state = state_with(
+        vec![
+            closed_ollama(),
+            provider("llamacpp", format!("http://{llama}/v1"), None, true),
+            provider("openai", "http://127.0.0.1:1/v1".into(), Some("k"), false),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    for slug in ["ollama:qwen3:8b", "openai:other"] {
+        assert_eq!(
+            sync_post(&state, Some(slug)).await.0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            stream_post(&state, Some(slug)).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(sync_post(&state, None).await.0, StatusCode::OK);
 }
 
 #[tokio::test]
@@ -927,6 +1020,76 @@ async fn openai_mock_with_gated_models(gate: Arc<tokio::sync::Semaphore>) -> (So
 }
 
 #[tokio::test]
+async fn slow_failing_probe_cannot_disable_healthy_replacement() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let old = serve(Router::new().route(
+        "/v1/models",
+        get({
+            let started = started.clone();
+            let release = release.clone();
+            move || async move {
+                started.notify_one();
+                release.notified().await;
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    ))
+    .await;
+    let state = state_with(
+        vec![provider("llamacpp", format!("http://{old}/v1"), None, true)],
+        "llamacpp",
+        "old-model",
+    )
+    .await;
+    let runtime = state.inference_runtime.clone();
+    let probe = runtime.read().unwrap().probe();
+    let slow = tokio::spawn(async move { probe.check(&runtime).await });
+    tokio::time::timeout(Duration::from_secs(2), started.notified())
+        .await
+        .expect("previous probe started");
+
+    // No periodic task is running. Publication itself must start a new probe,
+    // with the previous generation's positive result unavailable in the meantime.
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let (new, log) = openai_mock_with_gated_models(gate.clone()).await;
+    let mut registry = ProviderRegistry::new("llamacpp".into());
+    registry.register(provider("llamacpp", format!("http://{new}/v1"), None, true));
+    let backend = registry
+        .resolve_generation_boxed("llamacpp:gated-model")
+        .unwrap();
+    state.replace_generation_backend(Some(Arc::from(backend)), Arc::new(registry));
+    wait_for_hits(&log.models_hits, 1).await;
+    assert_eq!(log.models_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        sync_post(&state, None).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 0);
+
+    gate.add_permits(2); // health check and response metadata
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !ChatRuntimeSnapshot::capture(&state).default_available {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement became ready");
+    assert!(!slow.is_finished());
+    release.notify_one();
+    assert_eq!(
+        slow.await.unwrap(),
+        None,
+        "stale result must not emit a transition"
+    );
+    assert!(ChatRuntimeSnapshot::capture(&state).default_available);
+    let (status, body) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["model_info"]["model"], "gated-model");
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn sync_post_releases_the_generation_permit_before_awaiting_response_metadata() {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let (addr, log) = openai_mock_with_gated_models(gate.clone()).await;
@@ -1123,6 +1286,8 @@ fn hot_swap_to_openai_default(state: &AppState, openai_url: String, key: &str, m
         .resolve_generation_boxed(&format!("openai:{model}"))
         .expect("swapped default backend");
     *state.inference_runtime.write().unwrap() = InferenceRuntime {
+        backend_generation: 0,
+        default_available: Some(true),
         generation_backend: Some(Arc::from(backend)),
         provider_registry: Arc::new(registry),
     };
@@ -1176,10 +1341,11 @@ async fn post_response_describes_the_configuration_captured_before_a_mid_generat
     assert_eq!(info["model"], "openai:swap-model");
     assert_eq!(info["context_window"], 272_000);
     assert_eq!(info["context_window_source"], "provider");
-    assert_eq!(a_log.models_hits.load(Ordering::SeqCst), 1);
+    // Both the readiness check and response metadata use A.
+    assert_eq!(a_log.models_hits.load(Ordering::SeqCst), 2);
     assert_eq!(
         a_log.auth_headers.lock().unwrap().as_slice(),
-        ["Bearer key-a"]
+        ["Bearer key-a", "Bearer key-a"]
     );
     assert_eq!(b_log.models_hits.load(Ordering::SeqCst), 0);
     assert!(b_log.auth_headers.lock().unwrap().is_empty());
@@ -1362,13 +1528,17 @@ async fn sse_openai_mock(content: &'static str) -> SocketAddr {
     let body = format!(
         "data: {{\"id\":\"c\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"{content}\"}},\"finish_reason\":null}}]}}\n\ndata: [DONE]\n\n"
     );
-    serve(Router::new().route(
-        "/v1/chat/completions",
-        post(move || {
-            let body = body.clone();
-            async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
-        }),
-    ))
+    serve(
+        Router::new()
+            .route("/v1/models", get(|| async { StatusCode::OK }))
+            .route(
+                "/v1/chat/completions",
+                post(move || {
+                    let body = body.clone();
+                    async move { ([(header::CONTENT_TYPE, "text/event-stream")], body) }
+                }),
+            ),
+    )
     .await
 }
 
@@ -1432,6 +1602,8 @@ async fn selected_ollama_chat_uses_the_registered_endpoint_after_runtime_swap() 
         .resolve_generation_boxed("ollama:custom-local:1b")
         .expect("swapped backend");
     *state.inference_runtime.write().unwrap() = InferenceRuntime {
+        backend_generation: 0,
+        default_available: Some(true),
         generation_backend: Some(Arc::from(backend)),
         provider_registry: Arc::new(registry),
     };
