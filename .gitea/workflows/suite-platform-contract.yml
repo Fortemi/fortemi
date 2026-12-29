@@ -58,6 +58,9 @@ jobs:
       - name: Test committed test database fixture staging
         run: python3 -B -m unittest discover -s scripts/ci -p test_suite_testdb_fixture.py
 
+      - name: Test macOS prerequisite ordering
+        run: python3 -B -m unittest discover -s scripts/ci -p test_suite_macos_prereqs.py
+
       - name: Execute complete headless platform contract
         run: |
           set -euo pipefail
@@ -494,6 +497,7 @@ jobs:
           output_tar="/Volumes/build/tmp/suite-${GITHUB_RUN_ID}.tar.gz"
           repo_url="https://git.integrolabs.net/${GITHUB_REPOSITORY}.git"
           lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-macos-${GITHUB_RUN_ID}.sh"
+          scp scripts/ci/check-suite-macos-prereqs.sh "mutsu-suite:${lock_helper}.prereqs"
           scp scripts/ci/mutsu-build-lock.sh "mutsu-suite:${lock_helper}"
 
           remote_status=0
@@ -502,7 +506,7 @@ jobs:
             --timeout 3600 \
             -- bash -s -- \
             "$build_dir" "$output_tar" "$repo_url" "$CHAIN_SOURCE_SHA" \
-            "$GITHUB_RUN_ID" <<'REMOTE_SCRIPT' || remote_status=$?
+            "$GITHUB_RUN_ID" "${lock_helper}.prereqs" <<'REMOTE_SCRIPT' || remote_status=$?
           set -euo pipefail
           build_dir="$1"
           output_tar="$2"
@@ -518,25 +522,17 @@ jobs:
           export GIT_CONFIG_KEY_0=credential.helper
           export GIT_CONFIG_VALUE_0=
           export GIT_TERMINAL_PROMPT=0
+          prereq_script="$6"
+          bash "$prereq_script"
+
           mkdir -p "$TMPDIR" "$(dirname "$build_dir")"
           cleanup() {
             rm -rf "$build_dir"
           }
           trap cleanup EXIT INT TERM
 
-          command -v brew
-          command -v git
-          command -v cargo
-          if ! command -v node >/dev/null 2>&1 ||
-            ! command -v npm >/dev/null 2>&1; then
-            brew install node
-          fi
-          if ! command -v python3 >/dev/null 2>&1; then
-            brew install python
-          fi
           printf 'node: %s\n' "$(node --version)"
           printf 'npm: %s\n' "$(npm --version)"
-          printf 'pnpm: %s\n' "$(pnpm --version)"
           printf 'python: %s\n' "$(python3 --version)"
           printf 'cargo: %s\n' "$(cargo --version)"
 
@@ -580,7 +576,7 @@ jobs:
         run: |
           lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-macos-${GITHUB_RUN_ID}.sh"
           if [[ -f "$HOME/.ssh/config" ]]; then
-            ssh mutsu-suite rm -f "$lock_helper" || true
+            ssh mutsu-suite rm -f "$lock_helper" "${lock_helper}.prereqs" || true
           fi
           rm -f "$HOME/.ssh/mutsu_key" "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
           ci/vault-fetch.sh --cleanup

@@ -19,14 +19,14 @@ use tracing::{debug, info, warn};
 
 use crate::middleware::archive_routing::ArchiveContext;
 use crate::{ApiError, AppState, Auth};
-use matric_core::defaults::EMBED_DIMENSION;
+use matric_core::ServerEvent;
 use matric_core::{
     AuditEvent, AuditFailurePolicy, AuditOutcome, AuditSeverity, AuditSink, AuditSource,
     AuditVisibilityClass, AuthPrincipal, TracingSink,
 };
-use matric_core::{GenerationBackend, ServerEvent};
 use matric_inference::destination_policy::{DestinationPolicyError, DestinationSource};
-use matric_inference::OllamaBackend;
+
+pub(super) mod runtime;
 
 // =============================================================================
 // LOCAL CONFIG TYPES
@@ -1438,80 +1438,6 @@ pub async fn update_inference_config(
 
     // 3. Merge new values into existing DB override blob.
     let mut merged = existing_db;
-    let mut pending_ollama_config: Option<(String, String, String)> = None;
-
-    if let Some(partial_ollama) = &req.ollama {
-        let entry = merged
-            .as_object_mut()
-            .expect("json object")
-            .entry("ollama")
-            .or_insert(serde_json::json!({}));
-
-        // Resolve current values for fields not being overridden.
-        let env_o = EnvOllama::read();
-        let cur_base = entry.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
-        let cur_gen = entry
-            .get("generation_model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let cur_embed = entry
-            .get("embedding_model")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-
-        let merged_base = partial_ollama.base_url.clone().unwrap_or_else(|| {
-            if cur_base.is_empty() {
-                env_o.base_url.clone()
-            } else {
-                cur_base.to_string()
-            }
-        });
-        let merged_gen = partial_ollama.generation_model.clone().unwrap_or_else(|| {
-            if cur_gen.is_empty() {
-                env_o.generation_model.clone()
-            } else {
-                cur_gen.to_string()
-            }
-        });
-        let merged_embed = partial_ollama.embedding_model.clone().unwrap_or_else(|| {
-            if cur_embed.is_empty() {
-                env_o.embedding_model.clone()
-            } else {
-                cur_embed.to_string()
-            }
-        });
-
-        if let Err(e) = validate_ollama(&merged_base, &merged_gen, &merged_embed) {
-            return err(
-                StatusCode::BAD_REQUEST,
-                format!("Ollama config invalid: {e}"),
-            )
-            .into_response();
-        }
-
-        // Write changed fields into the blob.
-        let obj = entry.as_object_mut().expect("json object");
-        if partial_ollama.base_url.is_some() {
-            obj.insert("base_url".to_string(), Value::String(merged_base.clone()));
-        }
-        if partial_ollama.generation_model.is_some() {
-            obj.insert(
-                "generation_model".to_string(),
-                Value::String(merged_gen.clone()),
-            );
-        }
-        if partial_ollama.embedding_model.is_some() {
-            obj.insert(
-                "embedding_model".to_string(),
-                Value::String(merged_embed.clone()),
-            );
-        }
-
-        // Prepare the replacement backend. The live runtime is mutated only
-        // after validation, dry-run/archive branching, and DB persistence.
-        pending_ollama_config = Some((merged_base, merged_embed, merged_gen));
-    }
-
     if let Some(partial_openai) = &req.openai {
         let entry = merged
             .as_object_mut()
@@ -1810,7 +1736,6 @@ pub async fn update_inference_config(
     // Every destination write is policy-checked before persistence. Atomic
     // mode additionally proves provider reachability with the approved client.
     for (provider, touched) in [
-        ("ollama", req.ollama.is_some()),
         ("openai", req.openai.is_some()),
         ("llamacpp", req.llamacpp.is_some()),
         ("openrouter", req.openrouter.is_some()),
@@ -1848,90 +1773,15 @@ pub async fn update_inference_config(
         }
     }
 
-    // Build the hot-swap backend only after policy authorization, and retain
-    // the pinned client for every subsequent runtime call.
-    let pending_generation_backend: Option<std::sync::Arc<dyn GenerationBackend>> =
-        if let Some((base_url, embedding_model, generation_model)) = pending_ollama_config {
-            let approved = match state
-                .inference_destination_policy
-                .authorize(
-                    "ollama",
-                    &base_url,
-                    DestinationSource::OperatorConfiguration,
-                )
-                .await
-            {
-                Ok(approved) => approved,
-                Err(error) => {
-                    warn!(
-                        provider = "ollama",
-                        reason_code = error.reason_code(),
-                        "Ollama hot-swap destination denied"
-                    );
-                    return err(
-                        StatusCode::BAD_REQUEST,
-                        "Inference destination is not permitted by deployment policy",
-                    )
-                    .into_response();
-                }
-            };
-            let client = match approved.build_client(
-                std::time::Duration::from_secs(matric_core::defaults::GEN_TIMEOUT_SECS),
-                false,
-            ) {
-                Ok(client) => client,
-                Err(error) => {
-                    warn!(
-                        provider = "ollama",
-                        reason_code = error.reason_code(),
-                        "Ollama hot-swap client construction failed"
-                    );
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "Inference HTTP client could not be initialized",
-                    )
-                    .into_response();
-                }
-            };
-            let mut backend = OllamaBackend::with_config(
-                approved.base_url().to_string(),
-                embedding_model,
-                generation_model,
-                EMBED_DIMENSION,
-            );
-            backend.set_http_client(client);
-
-            if params.validate {
-                match backend.health_check().await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        return ApiError::ProviderFailure {
-                            capability: "Ollama inference configuration",
-                            detail: "Ollama health check returned unhealthy".to_string(),
-                        }
-                        .into_response();
-                    }
-                    Err(error) => {
-                        let diagnostic = error.to_string();
-                        warn!(
-                            provider = "ollama",
-                            reason_code = probe_failure_reason(&diagnostic),
-                            error_len = telemetry_text_len(&diagnostic),
-                            "Ollama inference configuration probe failed"
-                        );
-                        return ApiError::ProviderFailure {
-                            capability: "Ollama inference configuration",
-                            detail: "Ollama health check request failed".to_string(),
-                        }
-                        .into_response();
-                    }
-                }
-            }
-
-            Some(std::sync::Arc::new(backend))
-        } else {
-            None
-        };
+    // Ollama uses the same policy approval for validation and the live client.
+    let pending_ollama = if let Some(partial) = &req.ollama {
+        match runtime::prepare_ollama_update(&state, &mut merged, partial, params.validate).await {
+            Ok(backend) => Some(backend),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
 
     // Atomic-mode pre-flight: probe every backend touched by this request
     // before committing. On any failure, abort with 503 so the live registry
@@ -2327,7 +2177,7 @@ pub async fn update_inference_config(
             new_registry.set_embedding_provider(None);
         }
 
-        std::sync::Arc::new(new_registry)
+        new_registry
     };
 
     // 4. Persist merged config to DB.
@@ -2353,15 +2203,7 @@ pub async fn update_inference_config(
 
     info!("inference_override persisted via POST /api/v1/inference/config");
 
-    {
-        let mut rt = state.inference_runtime.write().unwrap();
-        if let Some(new_backend) = pending_generation_backend {
-            rt.generation_backend = Some(new_backend);
-            info!("Ollama backend hot-swapped from POST /api/v1/inference/config");
-        }
-        rt.provider_registry = pending_provider_registry;
-        info!("Provider registry rebuilt from POST /api/v1/inference/config");
-    }
+    runtime::install_update(&state, pending_provider_registry, pending_ollama);
 
     // 5. Build current effective config + emit hot-swap event (#657).
     let current_typed = build_effective_config(Some(&merged));
@@ -2546,11 +2388,7 @@ pub async fn delete_inference_config(
         .resolve_default_generation_boxed()
         .map(std::sync::Arc::from)
         .ok();
-    {
-        let mut rt = state.inference_runtime.write().unwrap();
-        rt.generation_backend = new_backend;
-        rt.provider_registry = new_registry;
-    }
+    state.replace_generation_backend(new_backend, new_registry);
 
     // 3. Build effective config + emit reset event (#657).
     //

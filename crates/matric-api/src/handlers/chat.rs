@@ -1,9 +1,9 @@
 //! Synchronous chat handler — calls the configured generation backend directly,
 //! bypassing the job queue.
 //!
-//! GPU availability is gated by a `tokio::Semaphore` in AppState. When all
-//! permits are taken (by other chat requests or concurrent GPU usage), the
-//! endpoint returns 503 immediately rather than queuing.
+//! After model resolution and validation, generation tries to acquire a GPU
+//! permit from the `tokio::Semaphore` in AppState. If all permits are taken,
+//! the endpoint returns 503 without queuing.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,16 +25,16 @@ use matric_api::services::chat_stream_store::{ResumeCursor, StoredFrame};
 use matric_api::services::ChatStreamStore;
 use matric_core::GenerationBackend;
 
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, ProblemDetails};
 use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
 use matric_inference::chat_ollama_cache::DiscoveryFetcher;
-use matric_inference::destination_policy::DestinationSource;
+use matric_inference::destination_policy::{DestinationPolicyError, DestinationSource};
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
-use matric_inference::provider::ProviderConfig;
+use matric_inference::provider::{chat::ollama_model_key, ProviderConfig};
 use matric_inference::ProviderRegistry;
 use uuid::Uuid;
 
@@ -62,11 +62,11 @@ pub struct ChatRequest {
     /// The user's message text.
     pub input: String,
     /// Optional model slug override. If omitted, uses the server's default generation model.
-    /// Accepts a model of any configured provider, bare (routed to the default
-    /// provider) or provider-qualified (`ollama:qwen3:8b`, `openai:gpt-4o`,
-    /// `llamacpp:name`); send a `model` slug returned by `GET /api/v1/chat/models`
-    /// unchanged. An Ollama model must be installed and not embedding-only; other
-    /// providers validate the model when it is used.
+    /// Send a `model` from `GET /api/v1/chat/models` unchanged. A registered
+    /// provider prefix followed by `:` or `/` selects that provider, otherwise
+    /// the default provider handles the name. For Ollama, `ollama/local` and
+    /// `ollama:local:latest` select the same installed model. Explicit tags
+    /// must match exactly. Embedding-only models cannot be used for chat.
     #[serde(default)]
     pub model: Option<String>,
     /// Optional context for RAG-style grounding.
@@ -200,10 +200,9 @@ pub enum ChatModelKind {
 /// context budget, thinking capability, and speed expectations.
 #[derive(Serialize, utoipa::ToSchema)]
 pub struct ChatModelInfo {
-    /// Canonical model slug (e.g., "qwen3:8b"): bare for the default provider,
-    /// provider-qualified (`openai:gpt-4o`) otherwise. It is the same string in
-    /// `GET /api/v1/chat/models` and in the chat response for the same selection,
-    /// and is valid as the request `model`.
+    /// Canonical model slug for chat requests. Only unambiguous names on
+    /// the default provider are bare. Other names include a provider prefix
+    /// (e.g. `llamacpp:ollama:local` for the llama.cpp model `ollama:local`).
     pub model: String,
     /// Model kind. Clients should use this, not `context_window == 0`, to tell
     /// embedding models from chat models.
@@ -341,38 +340,14 @@ pub async fn chat_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Check backend is configured. One immutable runtime snapshot (registry,
-    //    default provider and default backend) serves the whole request, so a
-    //    concurrent configuration hot-swap cannot mix two configurations.
+    // Capture the registry, default backend and its readiness together.
     let runtime = ChatRuntimeSnapshot::capture(&state);
-    if runtime.backend.is_none() {
+
+    let Some(semaphore) = &state.chat_semaphore else {
         return chat_service_unavailable("Chat generation backend is not available", 30);
-    }
-
-    // 2b. Check the provider is currently reachable (#630).
-    // The periodic reachability probe sets this flag; if the provider (e.g.
-    // Ollama) is down or not yet started, fail fast with a retry hint rather
-    // than blocking on a generation request that will time out.
-    if !state.inference_available.load(Ordering::Relaxed) {
-        return chat_service_unavailable("Chat provider is not reachable", 30);
-    }
-
-    // 3. Try to acquire a semaphore permit (non-blocking)
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s,
-        None => {
-            return chat_service_unavailable("Chat generation backend is not available", 30);
-        }
     };
 
-    let permit = match semaphore.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return chat_service_unavailable("Chat service is currently at capacity", 5);
-        }
-    };
-
-    // 4. Resolve model — use requested model or fall back to server default
+    // 3. Resolve and validate the model before reserving generation capacity.
     let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
@@ -380,7 +355,7 @@ pub async fn chat_handler(
     let chat_backend = target.backend.clone();
     let model_name = chat_backend.model_name();
 
-    // 6. Build conversation messages
+    // 4. Build conversation messages
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -394,6 +369,11 @@ pub async fn chat_handler(
     }
     prompt.push_str("user: ");
     prompt.push_str(input);
+
+    // 5. Only generation needs the GPU permit.
+    let Ok(permit) = semaphore.try_acquire() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
 
     debug!(
         model = model_name,
@@ -481,6 +461,7 @@ pub async fn chat_handler(
 /// metadata) comes from this snapshot, so a hot-swap mid-request cannot make the
 /// response describe a different configuration than the one that served it.
 pub(super) struct ChatRuntimeSnapshot {
+    default_available: bool,
     pub(super) backend: Option<Arc<dyn GenerationBackend>>,
     pub(super) registry: Arc<ProviderRegistry>,
 }
@@ -489,6 +470,7 @@ impl ChatRuntimeSnapshot {
     pub(super) fn capture(state: &AppState) -> Self {
         let runtime = state.inference_runtime.read().unwrap();
         Self {
+            default_available: runtime.default_available.unwrap_or(false),
             backend: runtime.generation_backend.clone(),
             registry: runtime.provider_registry.clone(),
         }
@@ -498,6 +480,17 @@ impl ChatRuntimeSnapshot {
     /// generation alias. Only an unspecified role falls back to name matching.
     pub(super) fn ollama_role(&self, model: &DiscoveredModel) -> ModelRole {
         effective_ollama_role(model.role(), configured_role(self, "ollama", &model.name))
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn ready_default_backend(&self) -> Result<Arc<dyn GenerationBackend>, Response> {
+        let backend = self.backend.as_ref().ok_or_else(|| {
+            chat_service_unavailable("Chat generation backend is not available", 30)
+        })?;
+        if !self.default_available {
+            return Err(chat_provider_unreachable());
+        }
+        Ok(backend.clone())
     }
 
     fn default_provider(&self) -> &str {
@@ -515,10 +508,8 @@ struct ChatTarget {
     model: String,
     /// Effective role used to classify `kind` in `model_info`.
     role: ModelRole,
-    /// Default provider of the snapshot the target was resolved from.
-    default_provider: String,
-    /// The provider's configuration as captured in that snapshot.
-    provider: Option<ProviderConfig>,
+    /// Registry captured at resolution, including provider configuration and prefixes.
+    registry: Arc<ProviderRegistry>,
     /// The model's Ollama discovery entry, when discovery ran.
     discovered: Option<DiscoveredModel>,
 }
@@ -527,9 +518,8 @@ impl ChatTarget {
     fn selection(&self) -> ModelSelection<'_> {
         ModelSelection {
             provider_id: &self.provider_id,
-            provider: self.provider.as_ref(),
-            default_provider: &self.default_provider,
-            model: &self.model,
+            registry: &self.registry,
+            model: self.discovered.as_ref().map_or(&self.model, |m| &m.name),
             role: self.role,
             discovered: self.discovered.as_ref(),
         }
@@ -540,9 +530,7 @@ impl ChatTarget {
 /// single runtime snapshot.
 struct ModelSelection<'a> {
     provider_id: &'a str,
-    /// Provider configuration from the snapshot (endpoint and key for metadata).
-    provider: Option<&'a ProviderConfig>,
-    default_provider: &'a str,
+    registry: &'a ProviderRegistry,
     model: &'a str,
     role: ModelRole,
     /// Ollama discovery entry used to enrich unknown models.
@@ -554,10 +542,13 @@ struct ModelSelection<'a> {
 /// names look like.
 fn configured_role(runtime: &ChatRuntimeSnapshot, provider_id: &str, model: &str) -> ModelRole {
     let is_default_backend = provider_id == runtime.default_provider()
-        && runtime
-            .backend
-            .as_ref()
-            .is_some_and(|b| b.model_name() == model);
+        && runtime.backend.as_ref().is_some_and(|b| {
+            if provider_id == "ollama" {
+                ollama_model_key(b.model_name()) == ollama_model_key(model)
+            } else {
+                b.model_name() == model
+            }
+        });
     if is_default_backend || configured_generation_model(provider_id).as_deref() == Some(model) {
         ModelRole::Generation
     } else {
@@ -581,8 +572,8 @@ fn effective_ollama_role(discovered_role: ModelRole, configured: ModelRole) -> M
 ///
 /// The slug is parsed with the snapshot registry's provider-aware parser.
 /// Validation runs against the chosen provider's catalog using the *parsed*
-/// bare model name (so `ollama:qwen3:8b` matches Ollama's `qwen3:8b`), while the
-/// original qualified slug is what routes the backend. Only Ollama has an
+/// bare model name (so `ollama:qwen3:8b` matches Ollama's `qwen3:8b`). The
+/// same parsed selection routes the backend. Only Ollama has an
 /// authoritative installed-model catalog; other providers' models are checked
 /// by the provider on use.
 #[allow(clippy::result_large_err)]
@@ -591,16 +582,10 @@ async fn resolve_chat_target(
     runtime: &ChatRuntimeSnapshot,
     requested: Option<&str>,
 ) -> Result<ChatTarget, Response> {
-    let Some(default_backend) = runtime.backend.clone() else {
-        return Err(chat_service_unavailable(
-            "Chat generation backend is not available",
-            30,
-        ));
-    };
     let registry = &runtime.registry;
-    let default_provider = registry.default_provider().to_string();
     let Some(slug) = requested else {
-        let provider_id = default_provider.clone();
+        let default_backend = runtime.ready_default_backend()?;
+        let provider_id = registry.default_provider().to_owned();
         let model = default_backend.model_name().to_string();
         // Operator-configured generation exception (docs/content/api.md).
         // No discovery here: the default model is never validated, and any
@@ -609,49 +594,59 @@ async fn resolve_chat_target(
         // generation path.
         return Ok(ChatTarget {
             backend: default_backend,
-            provider: registry.get_provider(&provider_id).cloned(),
+            registry: registry.clone(),
             provider_id,
             model,
             role: ModelRole::Generation,
-            default_provider,
             discovered: None,
         });
     };
 
-    let parsed = registry.parse_slug(slug);
+    let parsed = registry.parse_chat_slug(slug);
+    let is_default = parsed.provider_id == registry.default_provider();
+    if is_default {
+        // Bare names and qualified selections of the default share its probe.
+        runtime.ready_default_backend()?;
+    }
+    let provider = registry.get_provider(&parsed.provider_id);
+    if !is_default
+        && provider.is_some_and(|p| p.health == matric_inference::ProviderHealth::Unhealthy)
+    {
+        return Err(chat_provider_unreachable());
+    }
     let mut role = configured_role(runtime, &parsed.provider_id, &parsed.model);
     let mut discovered = None;
-    let provider = registry.get_provider(&parsed.provider_id);
-    let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" {
-        let provider = provider
-            .filter(|p| {
-                p.capabilities
-                    .contains(&matric_inference::ProviderCapability::Generation)
-            })
-            .ok_or_else(chat_model_unavailable)?;
-        // Discovery can fail on a healthy generation endpoint, but an absent
-        // catalog must not let generation bypass destination authorization.
-        let backend = approved_ollama_chat_backend(state, registry, provider, &parsed.model)
-            .await
-            .map_err(|_| chat_model_unavailable())?;
-        (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
-        Arc::from(backend)
+    let provider = provider
+        .filter(|p| {
+            p.capabilities
+                .contains(&matric_inference::ProviderCapability::Generation)
+        })
+        .ok_or_else(chat_model_unavailable)?;
+    let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" || !is_default {
+        Arc::from(approved_chat_backend(state, registry, provider, &parsed.model).await?)
     } else {
         // Operator-configured generation exception (docs/content/api.md):
         // the slug selects a registered provider and model, never the URL.
         Arc::from(
             registry
-                .resolve_generation_boxed(slug)
+                .resolve_generation_parsed(&parsed)
                 .map_err(|_| chat_model_unavailable())?,
         )
     };
+    if parsed.provider_id == "ollama" {
+        (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
+    }
+    // Successful live Ollama discovery already proved /api/tags reachable.
+    // Otherwise probe the selected alternative before starting generation or SSE.
+    if !is_default && discovered.is_none() && !backend.health_check().await.unwrap_or(false) {
+        return Err(chat_provider_unreachable());
+    }
     Ok(ChatTarget {
         backend,
-        provider: provider.cloned(),
+        registry: registry.clone(),
         provider_id: parsed.provider_id,
         model: parsed.model,
         role,
-        default_provider,
         discovered,
     })
 }
@@ -660,14 +655,16 @@ fn chat_model_unavailable() -> Response {
     ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response()
 }
 
-struct ChatModelUnavailable;
+fn chat_provider_unreachable() -> Response {
+    chat_service_unavailable("Chat provider is not reachable", 30)
+}
 
-async fn approved_ollama_chat_backend(
+async fn approved_chat_backend(
     state: &AppState,
     registry: &ProviderRegistry,
     provider: &ProviderConfig,
     model: &str,
-) -> Result<Box<dyn GenerationBackend>, ChatModelUnavailable> {
+) -> Result<Box<dyn GenerationBackend>, Response> {
     let approved = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
         state.inference_destination_policy.authorize(
@@ -677,14 +674,17 @@ async fn approved_ollama_chat_backend(
         ),
     )
     .await
-    .map_err(|_| ChatModelUnavailable)?
-    .map_err(|_| ChatModelUnavailable)?;
+    .map_err(|_| chat_provider_unreachable())?
+    .map_err(|err| match err {
+        DestinationPolicyError::ResolutionFailed => chat_provider_unreachable(),
+        _ => chat_model_unavailable(),
+    })?;
     let client = approved
         .build_client(provider.timeout, false)
-        .map_err(|_| ChatModelUnavailable)?;
+        .map_err(|_| chat_provider_unreachable())?;
     registry
         .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
-        .map_err(|_| ChatModelUnavailable)
+        .map_err(|_| chat_model_unavailable())
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is
@@ -704,7 +704,12 @@ async fn validate_chat_model(
     };
 
     // Check model is installed
-    let Some(found) = models.models.into_iter().find(|m| m.name == model) else {
+    let key = ollama_model_key(model);
+    let Some(found) = models
+        .models
+        .into_iter()
+        .find(|m| ollama_model_key(&m.name) == key)
+    else {
         return Err(
             ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response(),
         );
@@ -778,16 +783,6 @@ fn build_model_info(
         speed_tok_s,
         parameter_size: size,
         family,
-    }
-}
-
-/// Slug clients send back to select a model: bare for the default provider
-/// (matches `default_model`), provider-qualified otherwise.
-fn model_slug(provider_id: &str, default_provider: &str, model: &str) -> String {
-    if provider_id == default_provider {
-        model.to_string()
-    } else {
-        format!("{provider_id}:{model}")
     }
 }
 
@@ -1305,38 +1300,29 @@ pub async fn chat_stream_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Backend configured? One immutable runtime snapshot for the request.
+    // Capture the registry, default backend and its readiness together.
     let runtime = ChatRuntimeSnapshot::capture(&state);
-    if runtime.backend.is_none() {
+
+    let Some(semaphore) = &state.chat_semaphore else {
         return chat_service_unavailable("Chat generation backend is not available", 30);
-    }
-
-    // 2b. Provider reachable? (#630)
-    if !state.inference_available.load(Ordering::Relaxed) {
-        return chat_service_unavailable("Chat provider is not reachable", 30);
-    }
-
-    // 3. Acquire an OWNED permit — held for the full stream lifetime.
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s.clone(),
-        None => return chat_service_unavailable("Chat generation backend is not available", 30),
-    };
-    let permit = match semaphore.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return chat_service_unavailable("Chat service is currently at capacity", 5),
     };
 
-    // 4. Resolve model — requested or server default.
-    let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
+    // 3. Resolve and validate the model before reserving generation capacity.
+    let mut target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
     };
+    if req.model.is_none() {
+        enrich_default_target_from_cache(&state, &runtime.registry, &mut target);
+    }
     // The `done` frame reports the canonical slug clients send back (L1).
-    let done_model = model_slug(&target.provider_id, &target.default_provider, &target.model);
+    let done_model = target
+        .registry
+        .chat_slug(&target.provider_id, target.selection().model);
     let chat_backend = target.backend;
     let model_name = chat_backend.model_name().to_string();
 
-    // 5. Build conversation messages (same shape as chat_handler).
+    // 4. Build conversation messages (same shape as chat_handler).
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -1351,13 +1337,18 @@ pub async fn chat_stream_handler(
     prompt.push_str("user: ");
     prompt.push_str(input);
 
+    // 5. The stream task owns the permit for its full lifetime.
+    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
+
     debug!(
         model_len = chat_text_len(&model_name),
         prompt_len = prompt.len(),
         "Starting streaming chat request"
     );
 
-    // 6. Begin streaming. Each stream gets a session id; emitted frames carry an
+    // 5. Begin streaming. Each stream gets a session id; emitted frames carry an
     //    `id` of `{session}-{seq}` and are buffered in Redis for 60s so a
     //    reconnecting client can resume after its `Last-Event-ID` (#815).
     let metrics = state.chat_stream_metrics.clone();
@@ -1461,7 +1452,7 @@ impl std::fmt::Debug for ListChatModelsResponse {
     tag = "Chat",
     responses(
         (status = 200, description = "Configured chat models with best-effort metadata; not a provider health signal", body = ListChatModelsResponse),
-        (status = 503, description = "No chat model catalog available: Ollama discovery failed and no other generation provider is configured. This reflects discovery and configuration only; provider reachability is not otherwise reported here"),
+        (status = 503, description = "Ollama discovery failed and no other chat models are available. Problem type https://fortemi.com/problems/service-unavailable", body = ProblemDetails, content_type = "application/problem+json"),
     )
 )]
 pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoResponse {
@@ -1475,7 +1466,7 @@ pub async fn list_chat_models(State(state): State<AppState>) -> impl IntoRespons
 async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) -> Response {
     let config = ContextWindowConfig::from_env();
     let provider_registry = &runtime.registry;
-    let default_provider = runtime.default_provider().to_string();
+    let default_provider = runtime.default_provider();
 
     // Default model: from the snapshot's backend if configured, else from env
     let default_model = runtime
@@ -1525,8 +1516,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                 &config,
                 &ModelSelection {
                     provider_id: &provider.id,
-                    provider: Some(provider),
-                    default_provider: &default_provider,
+                    registry: provider_registry,
                     model,
                     role: ModelRole::Generation,
                     discovered: None,
@@ -1536,13 +1526,16 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
         }));
     let (discovered, provider_infos) = tokio::join!(discovery, provider_infos);
 
-    let mut models: Vec<ChatModelInfo> = Vec::new();
+    let mut models = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut default_slug = provider_registry.chat_slug(default_provider, &default_model);
 
     if let Some(discovered) = discovered.as_ref() {
         for m in &discovered.models {
             // Use the same role for filtering and metadata.
             let role = runtime.ollama_role(m);
-            if is_embedding_only(role, &m.name) {
+            let key = ollama_model_key(&m.name);
+            if is_embedding_only(role, &m.name) || !seen.insert(("ollama", key)) {
                 continue;
             }
             let info = resolved_model_info(
@@ -1550,37 +1543,34 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                 &config,
                 &ModelSelection {
                     provider_id: "ollama",
-                    provider: provider_registry.get_provider("ollama"),
-                    default_provider: &default_provider,
+                    registry: provider_registry,
                     model: &m.name,
                     role,
                     discovered: Some(m),
                 },
             )
             .await;
+            if default_provider == "ollama" && key == ollama_model_key(&default_model) {
+                default_slug.clone_from(&info.model);
+            }
             models.push(info);
         }
     }
 
-    for info in provider_infos {
-        // Embedding-only models are excluded for every provider.
-        if info.kind == ChatModelKind::Embedding || models.iter().any(|m| m.model == info.model) {
-            continue;
+    for ((provider, model), info) in provider_models.iter().zip(provider_infos) {
+        if info.kind != ChatModelKind::Embedding && seen.insert((&provider.id, model)) {
+            models.push(info);
         }
-        models.push(info);
     }
 
-    if discovered.is_none() && provider_models.is_empty() {
-        return ApiError::ProviderFailure {
-            capability: "Chat model discovery",
-            detail: CHAT_MODEL_DISCOVERY_FAILURE_DETAIL.to_string(),
-        }
-        .into_response();
+    if discovered.is_none() && models.is_empty() {
+        return ApiError::ServiceUnavailable(CHAT_MODEL_DISCOVERY_FAILURE_DETAIL.to_owned())
+            .into_response();
     }
 
     let response = ListChatModelsResponse {
         models,
-        default_model,
+        default_model: default_slug,
     };
 
     (
@@ -1716,7 +1706,7 @@ fn enrich_default_target_from_cache(
                 .result
                 .models
                 .iter()
-                .find(|m| m.name == target.model)
+                .find(|m| ollama_model_key(&m.name) == ollama_model_key(&target.model))
                 .cloned()
         });
 }
@@ -1769,15 +1759,13 @@ async fn resolved_model_info(
     config: &ContextWindowConfig,
     selection: &ModelSelection<'_>,
 ) -> ChatModelInfo {
-    let slug = model_slug(
-        selection.provider_id,
-        selection.default_provider,
-        selection.model,
-    );
+    let slug = selection
+        .registry
+        .chat_slug(selection.provider_id, selection.model);
     let (reported, stale) = if selection.provider_id == "ollama" {
         (ProviderContextReport::default(), false)
     } else {
-        match selection.provider {
+        match selection.registry.get_provider(selection.provider_id) {
             Some(provider) => {
                 provider_reported_context(state, config, provider, selection.model).await
             }
@@ -2081,12 +2069,10 @@ mod tests {
 
     #[test]
     fn test_model_slug_is_bare_only_for_default_provider() {
-        assert_eq!(model_slug("llamacpp", "llamacpp", "m"), "m");
-        assert_eq!(model_slug("openai", "llamacpp", "m"), "openai:m");
-        assert_eq!(
-            model_slug("ollama", "llamacpp", "qwen3:8b"),
-            "ollama:qwen3:8b"
-        );
+        let registry = ProviderRegistry::new("llamacpp".into());
+        assert_eq!(registry.chat_slug("llamacpp", "m"), "m");
+        assert_eq!(registry.chat_slug("openai", "m"), "openai:m");
+        assert_eq!(registry.chat_slug("ollama", "qwen3:8b"), "ollama:qwen3:8b");
     }
 
     #[tokio::test]
@@ -3394,4 +3380,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "chat_endpoint_tests.rs"]
-mod endpoint_tests;
+mod chat_endpoint_tests;

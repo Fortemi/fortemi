@@ -41,9 +41,62 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-10-19 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
+
+## CI recovery for dependency reviews (#1367)
+
+- [x] Reconcile both checks for December 28 and 29, 2026, for #1364 and #1365.
+  The cited `working/audit-remediation-20261204/ROADMAP.md` is absent from
+  `origin/main` at `a2cb87bc4028`. This section records the recovery plan.
+- [!] Recovery remains blocked on the reviews and feed decisions below.
+
+Run both checks in the **Check Docker bundle exposure policy** step of
+`.gitea/workflows/ci-builder.yaml` independently. The first failure can hide
+the second. Running each verifier with its own `today` set to the indicated
+date gave the following results against the unchanged manifests.
+
+| Date | `verify-third-party-dependencies.py` | `verify-python-sidecar-locks.py` |
+| --- | --- | --- |
+| 2026-12-28 | Exit 1, one stale image and one expired feed exception | Exit 0 |
+| 2026-12-29 | Exit 1, 12 stale images, one stale feed review and two expired feed exceptions | Exit 1, two stale locks |
+
+The last valid day is inclusive for both review cadence and exception expiry.
+Indices below refer to `docker/third-party-dependencies.json` and, for
+`locks`, `docker/python-sidecar-locks.json`.
+
+| Last valid day | First failing day | Records | Required action |
+| --- | --- | --- | --- |
+| 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Review the image last checked 2026-11-13 (30 days). |
+| 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Resolve the expired exception (#1237). The separate 90-day review from 2026-11-22 remains current through 2027-02-20. |
+| 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Review all eleven image pins. |
+| 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Review the feed and separately resolve its expired exception (#1345, planned exit #1344). |
+| 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Review both sidecar dependency graphs and lock hashes. |
+
+All reviews due December 28 were last recorded on 2026-11-28 with a 30-day
+cadence. The eleven image IDs in manifest order are
+`rust192-slim-bookworm-build`, `debian-bookworm-runtime`, `pgvector-postgres18`,
+`node22-bookworm-build-source`, `rust192-builder`, `python312-sidecar-base`,
+`redis7-bundle`, `speaches-cuda1263`, `speaches-cpu`, `ollama-workstation`
+and `llamacpp-server`.
+
+**Recovery steps**
+
+1. Address both existing failures and the entire December 28 cohort together.
+   Record evidence for each completed review before changing review dates.
+2. Have Fortemi CI maintainers resolve the Docker feed and Fortemi maintainers
+   resolve PGDG. Retire or replace each exception where possible. Joe must
+   explicitly approve any residual risk or extension for each feed, with
+   rationale, owner and new expiry. A review does not renew an exception.
+3. Before declaring recovery, require both commands to exit zero on the
+   actual CI date and rerun the workflow step. A December 28 sidecar pass
+   cannot establish readiness for December 29.
+
+   ```sh
+   python3 scripts/ci/verify-third-party-dependencies.py
+   python3 scripts/ci/verify-python-sidecar-locks.py
+   ```
 
 ## How to use this document
 
@@ -1026,6 +1079,10 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 
 ## Progress log
 
+- 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
+
+- 2026-12-28 — #1367 reconciled both CI checks through December 29. Reviews and exception decisions remain open.
+
 - 2026-10-19 — #1225 / PR #1253: recovered mint-time OIDC client attribution across delegated SSE stream/archive decisions, reconnect and denial; local/API-key and legacy records retain null attribution. Changed-file formatting and seven focused offline cases pass with disposable fixtures. Delivery, exact post-merge main CI and release acceptance remain pending; suite NO-GO is unchanged.
 
 - 2026-09-06 (2026-09-07 UTC receipts) — Lane A: HotM 2026.9.1 is published and installed, mirrored native assets verified, and ten installed desktop/mobile browser checks passed; real hosted-auth reconnection remains open in HotM #304. Server #1132/#1133 passed published Gitea bundle delayed readiness and verified recovery reuse/fresh restore at digest `f463db4e…`; GHCR/native delivery remains pending. React #415 is closed on verified 2026.9.2 publication. [Delivery ledger](lane-a-delivery-2026-09.md) records exact identities and remaining gates.
@@ -1747,3 +1804,9 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   semantic/hybrid baselines, HTTP/provider regeneration, and independent held-out
   relevance remain open. Local delivery only; original Git metadata is read-only,
   so branch commits are provided in a Git bundle for operator import.
+
+- [x] 2026-12-28 — #1371, #1372 and #1373 verified locally. Chat catalog
+  failures without a fallback return a 503 problem. Model names round-trip
+  to their original provider, and Ollama accepts an omitted `:latest` tag
+  while keeping other tags exact. All 84 provider and discovery tests and
+  94 chat tests passed. Delivery remains local.

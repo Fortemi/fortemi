@@ -31,6 +31,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use crate::provider::chat::ollama_model_key;
 use serde::Serialize;
 use tracing::warn;
 
@@ -202,9 +203,31 @@ impl ContextWindowConfig {
 
     /// Look up an explicit override for `model` on `provider`.
     pub fn override_for(&self, provider: &str, model: &str) -> Option<usize> {
-        self.overrides
-            .get(&format!("{provider}:{model}"))
+        if self.overrides.is_empty() {
+            return None;
+        }
+        let qualified = |name: &str| self.overrides.get(&format!("{provider}:{name}"));
+        if let Some(&tokens) = qualified(model) {
+            return Some(tokens);
+        }
+
+        let tagged;
+        let alias = if provider == "ollama" {
+            let base = ollama_model_key(model);
+            if base != model {
+                Some(base)
+            } else {
+                tagged = format!("{model}:latest");
+                (ollama_model_key(&tagged) == model).then_some(tagged.as_str())
+            }
+        } else {
+            None
+        };
+
+        alias
+            .and_then(qualified)
             .or_else(|| self.overrides.get(model))
+            .or_else(|| alias.and_then(|name| self.overrides.get(name)))
             .copied()
     }
 
@@ -570,6 +593,42 @@ mod tests {
         assert_eq!(cfg.override_for("openai", "b:latest"), None);
         assert_eq!(cfg.override_for("openai", "c"), None);
         assert_eq!(cfg.override_for("openai", "d"), None);
+    }
+
+    #[test]
+    fn ollama_overrides_cover_both_latest_spellings_only() {
+        for key in [
+            "ollama:local",
+            "ollama:local:latest",
+            "local",
+            "local:latest",
+        ] {
+            let cfg = ContextWindowConfig::parse(Some(&format!("{key}=4096")), None);
+            assert_eq!(cfg.override_for("ollama", "local"), Some(4096));
+            assert_eq!(cfg.override_for("ollama", "local:latest"), Some(4096));
+            assert_eq!(cfg.override_for("ollama", "local:8b"), None);
+        }
+        let cfg = ContextWindowConfig::parse(Some("local=4096,ollama:local:8b=8192"), None);
+        assert_eq!(cfg.override_for("openai", "local:latest"), None);
+        assert_eq!(cfg.override_for("ollama", "local:8b"), Some(8192));
+        assert_eq!(cfg.override_for("ollama", "local:8b:latest"), None);
+    }
+
+    #[test]
+    fn ollama_exact_overrides_beat_latest_aliases() {
+        let cfg =
+            ContextWindowConfig::parse(Some("ollama:local=4096,ollama:local:latest=8192"), None);
+        assert_eq!(cfg.override_for("ollama", "local"), Some(4096));
+        assert_eq!(cfg.override_for("ollama", "local:latest"), Some(8192));
+    }
+
+    #[test]
+    fn ollama_qualified_alias_beats_bare_exact_model() {
+        let cfg = ContextWindowConfig::parse(Some("ollama:local=4096,local:latest=8192"), None);
+        assert_eq!(cfg.override_for("ollama", "local:latest"), Some(4096));
+
+        let cfg = ContextWindowConfig::parse(Some("ollama:local:latest=4096,local=8192"), None);
+        assert_eq!(cfg.override_for("ollama", "local"), Some(4096));
     }
 
     #[test]

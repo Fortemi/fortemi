@@ -189,23 +189,67 @@ fn hosted_user_secret_routes() -> Router<AppState> {
 pub struct InferenceRuntime {
     pub generation_backend: Option<Arc<dyn GenerationBackend>>,
     pub provider_registry: Arc<matric_inference::ProviderRegistry>,
+    backend_generation: u64,
+    /// None while the first probe of a replacement is in flight.
+    default_available: Option<bool>,
 }
 
-/// Background task that periodically probes the generation backend for
-/// reachability and updates `inference_available` (#630).
-///
-/// Without this, a one-shot startup probe would latch Fortemi's
-/// `capabilities.chat.available` and `capabilities.inference.available` to
-/// `false` if the provider (e.g. Ollama) was still starting when Fortemi came
-/// up — leaving every client stuck in "offline mode"
-/// until Fortemi was manually restarted.
-///
-/// Interval is `INFERENCE_PROBE_INTERVAL_SECS` (default 30s). A transition in
-/// reachability is logged at INFO level so operators can correlate with
-/// provider availability.
+/// Capture both fields under the runtime lock, then release it for network I/O.
+struct InferenceProbe {
+    generation: u64,
+    backend: Option<Arc<dyn GenerationBackend>>,
+}
+
+impl InferenceRuntime {
+    fn probe(&self) -> InferenceProbe {
+        InferenceProbe {
+            generation: self.backend_generation,
+            backend: self.generation_backend.clone(),
+        }
+    }
+}
+
+impl InferenceProbe {
+    /// Return a transition only if the result still belongs to the live backend.
+    async fn check(self, runtime: &std::sync::RwLock<InferenceRuntime>) -> Option<bool> {
+        let reachable = match self.backend {
+            Some(backend) => backend.health_check().await.unwrap_or(false),
+            None => false,
+        };
+
+        let mut rt = runtime.write().unwrap();
+        if rt.backend_generation != self.generation {
+            return None;
+        }
+        let previous = rt.default_available.replace(reachable);
+        (previous != Some(reachable)).then_some(reachable)
+    }
+
+    async fn run(
+        self,
+        runtime: &std::sync::RwLock<InferenceRuntime>,
+        bus: &EventBus,
+        db: &Database,
+    ) {
+        if let Some(available) = self.check(runtime).await {
+            if available {
+                info!("Default inference provider became reachable");
+            } else {
+                warn!("Default inference provider became unreachable");
+            }
+            event_scope::publish_system(
+                db,
+                bus,
+                ServerEvent::InferenceAvailabilityChanged { available },
+            )
+            .await;
+        }
+    }
+}
+
+/// Periodically refresh default provider availability after startup (#630).
 async fn inference_reachability_probe(
     runtime: Arc<std::sync::RwLock<InferenceRuntime>>,
-    flag: Arc<AtomicBool>,
     event_bus: Arc<EventBus>,
     interval_secs: u64,
     db: Database,
@@ -216,33 +260,13 @@ async fn inference_reachability_probe(
 
     loop {
         interval.tick().await;
-
-        let backend = {
+        let probe = {
             let rt = runtime.read().unwrap();
-            rt.generation_backend.clone()
+            // The replacement task owns the first check for its generation.
+            rt.default_available.map(|_| rt.probe())
         };
-
-        let reachable = match backend {
-            Some(b) => b.health_check().await.unwrap_or(false),
-            None => false,
-        };
-
-        let previous = flag.swap(reachable, Ordering::Relaxed);
-        if previous != reachable {
-            if reachable {
-                info!("Inference provider became reachable — chat endpoint enabled");
-            } else {
-                warn!("Inference provider became unreachable — chat endpoint disabled");
-            }
-            // Emit SSE event so clients clear/raise offline banners without polling `/health`.
-            event_scope::publish_system(
-                &db,
-                &event_bus,
-                ServerEvent::InferenceAvailabilityChanged {
-                    available: reachable,
-                },
-            )
-            .await;
+        if let Some(probe) = probe {
+            probe.run(&runtime, &event_bus, &db).await;
         }
     }
 }
@@ -1452,13 +1476,6 @@ struct AppState {
     /// Semaphore limiting concurrent chat requests to avoid VRAM contention (#549).
     /// None if Ollama generation is not configured.
     chat_semaphore: Option<Arc<tokio::sync::Semaphore>>,
-    /// Live reachability flag for the inference provider (#630).
-    ///
-    /// Updated by a background probe task (see `inference_reachability_probe`).
-    /// Consumers (chat handler, `/health`) read this rather than relying on the
-    /// one-shot startup probe, so availability recovers automatically when a
-    /// provider (e.g. Ollama) starts after Fortemi.
-    inference_available: Arc<AtomicBool>,
     /// Counters for the streaming chat endpoint, surfaced on `/health/streaming` (#814).
     chat_stream_metrics: Arc<ChatStreamMetrics>,
     /// Backpressure gauges/counters for `/ingest/stream`, surfaced on `/health/streaming` (#827).
@@ -1472,6 +1489,29 @@ struct AppState {
 }
 
 impl AppState {
+    /// Publish the backend and registry together. Only a probe of this generation
+    /// can enable the new default, even if the old backend is still responding.
+    fn replace_generation_backend(
+        &self,
+        backend: Option<Arc<dyn GenerationBackend>>,
+        registry: Arc<matric_inference::ProviderRegistry>,
+    ) {
+        let runtime = self.inference_runtime.clone();
+        let probe = {
+            let mut rt = runtime.write().unwrap();
+            rt.backend_generation += 1;
+            rt.generation_backend = backend;
+            rt.provider_registry = registry;
+            rt.default_available = None;
+            rt.probe()
+        };
+        let bus = self.event_bus.clone();
+        let db = self.db.clone();
+        tokio::spawn(async move {
+            probe.run(&runtime, &bus, &db).await;
+        });
+    }
+
     /// Get the current generation backend (clones the Arc, drops lock immediately).
     fn generation_backend(&self) -> Option<Arc<dyn GenerationBackend>> {
         self.inference_runtime
@@ -5122,7 +5162,7 @@ async fn main() -> anyhow::Result<()> {
     // Create chat backend + semaphore (#549).
     // Always construct the backend from env so `capabilities.inference.configured`
     // reflects user configuration (not a single startup probe). The
-    // `inference_available` flag below is updated by a periodic probe task (#630)
+    // default provider availability is refreshed by a periodic probe task (#630)
     // so transient provider unreachability recovers without a Fortemi restart.
     let permits = matric_core::defaults::chat_max_concurrent();
     let generation_backend: Option<Arc<dyn GenerationBackend>> = provider_registry
@@ -5137,25 +5177,15 @@ async fn main() -> anyhow::Result<()> {
         .ok();
     let chat_semaphore: Option<Arc<tokio::sync::Semaphore>> =
         Some(Arc::new(tokio::sync::Semaphore::new(permits)));
-    let inference_available = Arc::new(AtomicBool::new(false));
-
-    // Initial startup probe — populate the flag immediately so a freshly-started
-    // Fortemi with reachable Ollama doesn't wait a full probe interval.
-    if let Some(ref backend) = generation_backend {
-        match backend.health_check().await {
-            Ok(true) => {
-                info!(
-                    permits,
-                    "Chat endpoint enabled (generation provider reachable)"
-                );
-                inference_available.store(true, Ordering::Relaxed);
-            }
-            _ => {
-                warn!(
-                    "Generation provider not reachable at startup — chat endpoint will re-enable when it becomes available (#630)"
-                );
-            }
-        }
+    // Seed readiness before serving requests, without waiting for a periodic tick.
+    let default_available = match &generation_backend {
+        Some(backend) => backend.health_check().await.unwrap_or(false),
+        None => false,
+    };
+    if default_available {
+        info!(permits, "Default generation provider reachable");
+    } else {
+        warn!("Default generation provider unavailable at startup");
     }
 
     // Create app state
@@ -5263,11 +5293,12 @@ async fn main() -> anyhow::Result<()> {
         inference_runtime: Arc::new(std::sync::RwLock::new(InferenceRuntime {
             generation_backend,
             provider_registry: provider_registry.clone(),
+            backend_generation: 0,
+            default_available: Some(default_available),
         })),
         tus_staging_path,
         pause_state,
         chat_semaphore,
-        inference_available: inference_available.clone(),
         chat_stream_metrics: Arc::new(ChatStreamMetrics::default()),
         ingest_stream_metrics: Arc::new(
             crate::handlers::ingest_stream::IngestStreamMetrics::default(),
@@ -5381,7 +5412,6 @@ async fn main() -> anyhow::Result<()> {
             .filter(|&v: &u64| v > 0)
             .unwrap_or(30);
         let runtime = state.inference_runtime.clone();
-        let flag = inference_available.clone();
         let bus = state.event_bus.clone();
         let probe_db = state.db.clone();
         info!(
@@ -5389,7 +5419,7 @@ async fn main() -> anyhow::Result<()> {
             "Starting periodic inference reachability probe (#630)"
         );
         tokio::spawn(async move {
-            inference_reachability_probe(runtime, flag, bus, probe_interval_secs, probe_db).await;
+            inference_reachability_probe(runtime, bus, probe_interval_secs, probe_db).await;
         });
     }
 
@@ -14634,9 +14664,14 @@ async fn health_check(
     // `configured` reflects static env/db config; `available` reflects the latest
     // periodic reachability probe (#630) so transient provider outages don't latch
     // chat to "offline" for the Fortemi process lifetime.
-    let gen_backend = state.generation_backend();
-    let provider_registry = state.provider_registry();
-    let inference_reachable = state.inference_available.load(Ordering::Relaxed);
+    let (gen_backend, provider_registry, inference_reachable) = {
+        let rt = state.inference_runtime.read().unwrap();
+        (
+            rt.generation_backend.clone(),
+            rt.provider_registry.clone(),
+            rt.default_available.unwrap_or(false),
+        )
+    };
     let inference_info = match &gen_backend {
         Some(backend) => {
             let provider_url = provider_registry
@@ -74479,6 +74514,8 @@ not-json
             extraction_strategies: Vec::new(),
             inference_runtime: Arc::new(std::sync::RwLock::new(InferenceRuntime {
                 generation_backend: None,
+                backend_generation: 0,
+                default_available: Some(false),
                 provider_registry: std::sync::Arc::new(
                     matric_inference::ProviderRegistry::from_env(),
                 ),
@@ -74486,7 +74523,6 @@ not-json
             pause_state: None,
             tus_staging_path: "/tmp/matric-tus-staging-test".to_string(),
             chat_semaphore: None,
-            inference_available: Arc::new(AtomicBool::new(false)),
             chat_stream_metrics: Arc::new(ChatStreamMetrics::default()),
             ingest_stream_metrics: Arc::new(
                 crate::handlers::ingest_stream::IngestStreamMetrics::default(),
@@ -81512,6 +81548,8 @@ not-json
             extraction_strategies: Vec::new(),
             inference_runtime: Arc::new(std::sync::RwLock::new(InferenceRuntime {
                 generation_backend: None,
+                backend_generation: 0,
+                default_available: Some(false),
                 provider_registry: std::sync::Arc::new(
                     matric_inference::ProviderRegistry::from_env(),
                 ),
@@ -81519,7 +81557,6 @@ not-json
             tus_staging_path: "/tmp/matric-tus-staging-test".to_string(),
             pause_state: None,
             chat_semaphore: None,
-            inference_available: Arc::new(AtomicBool::new(false)),
             chat_stream_metrics: Arc::new(ChatStreamMetrics::default()),
             ingest_stream_metrics: Arc::new(
                 crate::handlers::ingest_stream::IngestStreamMetrics::default(),
@@ -83381,6 +83418,8 @@ not-json
             extraction_strategies: Vec::new(),
             inference_runtime: Arc::new(std::sync::RwLock::new(InferenceRuntime {
                 generation_backend: None,
+                backend_generation: 0,
+                default_available: Some(false),
                 provider_registry: std::sync::Arc::new(
                     matric_inference::ProviderRegistry::from_env(),
                 ),
@@ -83388,7 +83427,6 @@ not-json
             tus_staging_path: "/tmp/matric-tus-staging-test".to_string(),
             pause_state: None,
             chat_semaphore: None,
-            inference_available: Arc::new(AtomicBool::new(false)),
             chat_stream_metrics: Arc::new(ChatStreamMetrics::default()),
             ingest_stream_metrics: Arc::new(
                 crate::handlers::ingest_stream::IngestStreamMetrics::default(),
@@ -83754,6 +83792,8 @@ not-json
             extraction_strategies: Vec::new(),
             inference_runtime: Arc::new(std::sync::RwLock::new(InferenceRuntime {
                 generation_backend: None,
+                backend_generation: 0,
+                default_available: Some(false),
                 provider_registry: std::sync::Arc::new(
                     matric_inference::ProviderRegistry::from_env(),
                 ),
@@ -83761,7 +83801,6 @@ not-json
             tus_staging_path: "/tmp/matric-tus-staging-test".to_string(),
             pause_state: None,
             chat_semaphore: None,
-            inference_available: Arc::new(AtomicBool::new(false)),
             chat_stream_metrics: Arc::new(ChatStreamMetrics::default()),
             ingest_stream_metrics: Arc::new(
                 crate::handlers::ingest_stream::IngestStreamMetrics::default(),

@@ -11,9 +11,9 @@
 //!   never reuses another configuration's data;
 //! - concurrent callers share one in-flight refresh per key (single flight),
 //!   run in a background task bounded by [`CatalogConfig::refresh_deadline`];
-//! - an expired value is served stale while one refresh runs, and kept after
-//!   failed or empty refreshes for [`CatalogConfig::max_stale`] (stale while
-//!   error); failures back off for [`CatalogConfig::negative_ttl`];
+//! - failed refreshes back off for [`CatalogConfig::negative_ttl`]. An empty
+//!   response preserves a nonempty inventory only until its original age
+//!   reaches [`CatalogConfig::max_stale`]. The next success can be empty.
 //! - [`peek`](OllamaDiscoveryCache::peek) never waits: it returns what is cached
 //!   and, when needed, starts a background refresh. [`lookup`](OllamaDiscoveryCache::lookup)
 //!   additionally waits at most the caller's bound for a cold fetch.
@@ -69,7 +69,7 @@ struct CachedValue {
 #[derive(Default)]
 struct Slot {
     value: Option<CachedValue>,
-    last_failure: Option<Instant>,
+    retry_at: Option<Instant>,
     inflight: Option<watch::Receiver<bool>>,
 }
 
@@ -190,9 +190,7 @@ impl OllamaDiscoveryCache {
                     }));
                 }
             }
-            let backing_off = slot
-                .last_failure
-                .is_some_and(|t| now.duration_since(t) < self.config.negative_ttl);
+            let backing_off = slot.retry_at.is_some_and(|retry_at| now < retry_at);
             if slot.inflight.is_none() && !backing_off {
                 let (tx, rx) = watch::channel(false);
                 slot.inflight = Some(rx);
@@ -219,13 +217,15 @@ impl OllamaDiscoveryCache {
 
     fn spawn_refresh(&self, key: CatalogKey, fetcher: DiscoveryFetcher, done: watch::Sender<bool>) {
         let slots = self.slots.clone();
-        let deadline = self.config.refresh_deadline;
+        let config = self.config;
         tokio::spawn(async move {
             // A panicking or hung fetcher must never leave the slot in flight.
             let fetch = async move { fetcher().await };
-            let outcome =
-                tokio::time::timeout(deadline, std::panic::AssertUnwindSafe(fetch).catch_unwind())
-                    .await;
+            let outcome = tokio::time::timeout(
+                config.refresh_deadline,
+                std::panic::AssertUnwindSafe(fetch).catch_unwind(),
+            )
+            .await;
             let result = match outcome {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => {
@@ -240,26 +240,29 @@ impl OllamaDiscoveryCache {
             if let Ok(mut slots) = slots.lock() {
                 if let Some(slot) = slots.get_mut(&key) {
                     slot.inflight = None;
-                    let cached_non_empty = slot
-                        .value
-                        .as_ref()
-                        .is_some_and(|v| !v.result.models.is_empty());
-                    let result = match result {
-                        Some(r) if r.models.is_empty() && cached_non_empty => {
+                    let now = Instant::now();
+                    match (result, &slot.value) {
+                        (Some(r), Some(value))
+                            if r.models.is_empty()
+                                && !value.result.models.is_empty()
+                                && now.duration_since(value.fetched_at) < config.max_stale =>
+                        {
                             warn!("Ollama discovery refresh returned no models; keeping the cached list");
-                            None
+                            // A transient empty response must not delay the next
+                            // lookup past the original inventory's expiration.
+                            slot.retry_at = Some(
+                                (now + config.negative_ttl)
+                                    .min(value.fetched_at + config.max_stale),
+                            );
                         }
-                        other => other,
-                    };
-                    match result {
-                        Some(result) => {
+                        (Some(result), _) => {
                             slot.value = Some(CachedValue {
                                 result: Arc::new(result),
-                                fetched_at: Instant::now(),
+                                fetched_at: now,
                             });
-                            slot.last_failure = None;
+                            slot.retry_at = None;
                         }
-                        None => slot.last_failure = Some(Instant::now()),
+                        (None, _) => slot.retry_at = Some(now + config.negative_ttl),
                     }
                 }
             }
@@ -451,7 +454,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_success_does_not_replace_a_non_empty_snapshot() {
+    async fn empty_success_preserves_a_non_empty_snapshot_within_max_stale() {
         let calls = Arc::new(AtomicUsize::new(0));
         let cache = OllamaDiscoveryCache::new(cfg());
         let f = scripted(calls.clone(), vec![Some(2), Some(0)]);
@@ -514,6 +517,41 @@ mod tests {
             cache.peek(&key(), f).is_none(),
             "dropped at the original max_stale, not extended by empty refreshes"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn repeated_empty_refreshes_replace_a_warm_inventory_after_max_stale() {
+        let config = cfg();
+        let cache = OllamaDiscoveryCache::new(config);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let f = scripted(calls.clone(), vec![Some(1), Some(0)]);
+        let warm = cache
+            .lookup(&key(), f.clone(), config.cold_wait)
+            .await
+            .unwrap();
+        assert_eq!(warm.result.models.len(), 1);
+        let expires = Instant::now() + config.max_stale;
+
+        // The last empty refresh's normal backoff would outlive the snapshot.
+        tokio::time::sleep(config.fresh_ttl).await;
+        assert!(cache.peek(&key(), f.clone()).unwrap().stale);
+        tokio::time::sleep_until(expires - config.negative_ttl / 2).await;
+        assert_eq!(
+            cache.peek(&key(), f.clone()).unwrap().result.models.len(),
+            1
+        );
+        tokio::time::sleep_until(expires).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let empty = cache
+            .lookup(&key(), f.clone(), config.cold_wait)
+            .await
+            .expect("expired inventory must accept a valid empty response");
+        assert!(!empty.stale);
+        assert!(empty.result.models.is_empty());
+        assert!(empty.result.generation_models.is_empty());
+        assert!(cache.peek(&key(), f).unwrap().result.models.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

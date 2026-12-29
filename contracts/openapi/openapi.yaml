@@ -1677,7 +1677,11 @@ paths:
               schema:
                 $ref: '#/components/schemas/ListChatModelsResponse'
         '503':
-          description: 'No chat model catalog available: Ollama discovery failed and no other generation provider is configured. This reflects discovery and configuration only; provider reachability is not otherwise reported here'
+          description: Ollama discovery failed and no other chat models are available. Problem type https://fortemi.com/problems/service-unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetails'
         '429':
           content:
             application/problem+json:
@@ -10553,10 +10557,9 @@ components:
         model:
           type: string
           description: |-
-            Canonical model slug (e.g., "qwen3:8b"): bare for the default provider,
-            provider-qualified (`openai:gpt-4o`) otherwise. It is the same string in
-            `GET /api/v1/chat/models` and in the chat response for the same selection,
-            and is valid as the request `model`.
+            Canonical model slug for chat requests. Only unambiguous names on
+            the default provider are bare. Other names include a provider prefix
+            (e.g. `llamacpp:ollama:local` for the llama.cpp model `ollama:local`).
         parameter_size:
           type:
           - string
@@ -10598,11 +10601,11 @@ components:
           - 'null'
           description: |-
             Optional model slug override. If omitted, uses the server's default generation model.
-            Accepts a model of any configured provider, bare (routed to the default
-            provider) or provider-qualified (`ollama:qwen3:8b`, `openai:gpt-4o`,
-            `llamacpp:name`); send a `model` slug returned by `GET /api/v1/chat/models`
-            unchanged. An Ollama model must be installed and not embedding-only; other
-            providers validate the model when it is used.
+            Send a `model` from `GET /api/v1/chat/models` unchanged. A registered
+            provider prefix followed by `:` or `/` selects that provider, otherwise
+            the default provider handles the name. For Ollama, `ollama/local` and
+            `ollama:local:latest` select the same installed model. Explicit tags
+            must match exactly. Embedding-only models cannot be used for chat.
     ChunkingStrategy:
       type: string
       description: Chunking strategy for document processing.
