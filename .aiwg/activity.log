@@ -16,3 +16,4 @@
 ## [2026-12-29 08:37] update | roadmap: advanced #1405 — Updated the OpenAPI checksum. Receipt passed locally and check-file rejected drift.
 ## [2026-12-29 06:55] update | roadmap: advanced #1352 — upgraded Dalek, verified stored keys and ciphertext in both directions, and retired RUSTSEC-2026-0620. 243 tests and workspace audit and deny passed.
 ## [2026-12-29 06:56] update | roadmap: advanced #1358 — synthetic PostgreSQL custody rehearsal, 14 tests passed, eight events verified offline. Independent custody and deployed controls remain open.
+## [2026-12-29 08:13] update | roadmap: advanced #1356 — synthetic evidence manifest, verifier and runbook. Seven offline tests passed. Authorized readback pending.
