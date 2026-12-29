@@ -16,10 +16,10 @@ SPEC = importlib.util.spec_from_file_location("verify_python_sidecar_locks", SCR
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-# Historical inventory as of the November 28 review. These tests check
+# Historical inventory as of the December 29 review. These tests check
 # validity on that date only. Run the verifier CLI without a clock override
 # for live readiness (including expiry and review cadence).
-FIXTURE_DATE = dt.date(2026, 11, 28)
+FIXTURE_DATE = dt.date(2026, 12, 29)
 
 
 class PythonSidecarLockTests(unittest.TestCase):

@@ -19,10 +19,31 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-# Historical inventory as of the November 28 review. These tests check
+# Historical inventory as of the December 29 review. These tests check
 # validity on that date only. Run the verifier CLI without a clock override
 # for live readiness (including expiry and review cadence).
-FIXTURE_DATE = dt.date(2026, 11, 28)
+FIXTURE_DATE = dt.date(2026, 12, 29)
+
+
+def package_feed() -> dict:
+    """Exercise exception policy independently of the retired production feeds."""
+    return {
+        "id": "example", "url": "https://packages.example.invalid",
+        "surface": "Dockerfile.bundle", "role": "test",
+        "verification": "signed index", "key_fingerprint": "A" * 40,
+        "version_policy": "exact", "sbom_evidence": "package list",
+        "reviewed_at": FIXTURE_DATE.isoformat(), "update_cadence_days": 30,
+        "rollback": "restore image", "exception_owner": "test",
+        "exception_expires": FIXTURE_DATE.isoformat(),
+    }
+
+
+def add_package_feed(root: Path, manifest: dict) -> dict:
+    feed = package_feed()
+    manifest["package_feeds"].append(feed)
+    with (root / feed["surface"]).open("a", encoding="utf-8") as surface:
+        surface.write(f"\n# {feed['url']} {feed['key_fingerprint']}\n")
+    return feed
 
 
 class ThirdPartyDependencyTests(unittest.TestCase):
@@ -33,7 +54,8 @@ class ThirdPartyDependencyTests(unittest.TestCase):
         with self.fixture_root() as root:
             path = root / MODULE.MANIFEST
             manifest = json.loads(path.read_text(encoding="utf-8"))
-            entries = [manifest, manifest["images"][0], manifest["package_feeds"][0]]
+            feed = add_package_feed(root, manifest)
+            entries = [manifest, manifest["images"][0], feed]
             for offset in (0, 1):
                 with self.subTest(days_after_evaluation=offset):
                     for entry in entries:
@@ -186,7 +208,9 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest_path = root / MODULE.MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["images"][0]["reviewed_at"] = "2025-01-01"
-            manifest["package_feeds"][0]["exception_expires"] = (FIXTURE_DATE - dt.timedelta(days=1)).isoformat()
+            self.assertEqual(manifest["package_feeds"], [])
+            feed = add_package_feed(root, manifest)
+            feed["exception_expires"] = (FIXTURE_DATE - dt.timedelta(days=1)).isoformat()
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             errors = MODULE.verify(root, today=FIXTURE_DATE)
@@ -194,6 +218,71 @@ class ThirdPartyDependencyTests(unittest.TestCase):
 
             self.assertIn("review is stale", output)
             self.assertIn("exception is expired", output)
+
+    def test_retired_docker_feed_is_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            manifest["package_feeds"].append({"id": "docker-debian-ci"})
+            path.write_text(json.dumps(manifest))
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
+            self.assertIn("docker-debian-ci is retired", "\n".join(errors))
+
+    def test_builder_lock_checksum_drift_is_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            lock = json.loads(path.read_text())
+            artifact = next(a for a in lock["artifacts"] if a["architecture"] == "arm64")
+            artifact["sha256"] = "a" * 64
+            path.write_text(json.dumps(lock, indent=2) + "\n")
+
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
+            self.assertIn("lock or installation drift", "\n".join(errors))
+
+    def test_builder_dockerfile_version_and_checksum_checks_are_required(self) -> None:
+        with self.fixture_root() as root:
+            path = root / "build/Dockerfile.builder"
+            original = path.read_text()
+            for old, new, error in (
+                ("ARG DOCKER_CLI_VERSION=", "ARG DOCKER_CLI_VERSION=6:", "DOCKER_CLI_VERSION"),
+                ("ARG DOCKER_BUILDX_VERSION=", "ARG DOCKER_BUILDX_VERSION=1:", "DOCKER_BUILDX_VERSION"),
+                ('echo "$sha256  $package.deb" | sha256sum -c -', "true", "installation drift"),
+            ):
+                with self.subTest(old=old):
+                    path.write_text(original.replace(old, new))
+                    self.assertIn(error, "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
+
+    def test_builder_lock_requires_exact_bookworm_artifacts(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            original = path.read_text()
+            for field, value, expected in (
+                ("sha256", "bad", ".sha256 must be"),
+                ("url", "https://example.invalid/a.deb", ".url does not match"),
+                ("version", "9.9.9-1~debian.12~bookworm", ".version does not match"),
+                ("architecture", "ppc64le", "unsupported or duplicate"),
+                ("package", None, "unsupported or duplicate"),
+            ):
+                with self.subTest(field=field):
+                    lock = json.loads(original)
+                    artifact = next(a for a in lock["artifacts"] if a["package"] == "docker-buildx-plugin")
+                    artifact[field] = value
+                    path.write_text(json.dumps(lock))
+                    self.assertIn(expected, "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
+
+    def test_builder_lock_missing_duplicate_and_stale_are_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            lock = json.loads(path.read_text())
+            lock["artifacts"][-1] = lock["artifacts"][0]
+            lock["reviewed_at"] = "2025-01-01"
+            path.write_text(json.dumps(lock))
+            errors = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
+            self.assertIn("unsupported or duplicate", errors)
+            self.assertIn(f"{MODULE.LOCK}: missing", errors)
+            self.assertIn(f"{MODULE.LOCK} review is stale", errors)
+            path.unlink()
+            self.assertIn("cannot read builder package inputs", "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
 
     def test_retired_llamacpp_namespace_is_rejected(self) -> None:
         with self.fixture_root() as root:
@@ -215,12 +304,61 @@ class ThirdPartyDependencyTests(unittest.TestCase):
         with self.fixture_root() as root:
             script = root / "scripts/test-keycloak-reference-realm.sh"
             script.write_text(script.read_text().replace(
-                "sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54",
+                "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
                 "sha256:" + "a" * 64,
             ))
             errors = MODULE.verify(root, today=FIXTURE_DATE)
             self.assertIn("digest is absent", "\n".join(errors))
             self.assertIn("surfaces mismatch", "\n".join(errors))
+
+    def test_postgis_hashes_are_required_on_both_surfaces(self) -> None:
+        for surface in ("Dockerfile.bundle", "build/Dockerfile.testdb"):
+            with self.subTest(surface=surface), self.fixture_root() as root:
+                lock = json.loads((root / MODULE.MANIFEST).read_text())["postgis_artifacts"]
+                path = root / surface
+                original = path.read_text()
+                for value in [lock["version"], *lock["sha256"].values()]:
+                    with self.subTest(pin=value):
+                        path.write_text(original.replace(value, "0" * len(value)))
+                        errors = MODULE.verify(root, today=FIXTURE_DATE)
+                        self.assertIn(f"{surface}: reviewed PostGIS", "\n".join(errors))
+
+    def test_postgis_unverified_or_mutable_install_is_rejected(self) -> None:
+        for before, after in (
+            ('"SHA256:$digest"', ""),
+            ('"SHA256:$scripts_digest"', ""),
+            ("apt-helper download-file", "apt-helper download-file --allow-unauthenticated"),
+            ('"./$binary"', 'postgresql-18-postgis-3'),
+            ("pgdg.list", "other.list"),
+            ('Acquire::Retries "0"', 'Acquire::Retries "3"'),
+            ("exit 1 ;;", "exit 0 ;;"),
+            ("POSTGIS\n\n#", "POSTGIS\nRUN echo bookworm-pgdg-archive\n\n#"),
+        ):
+            with self.subTest(before=before), self.fixture_root() as root:
+                path = root / "build/Dockerfile.testdb"
+                path.write_text(path.read_text().replace(before, after))
+                self.assertIn("PostGIS", "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
+
+    def test_postgis_manifest_requires_a_complete_artifact_set(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            lock = manifest["postgis_artifacts"]
+            for invalid in (None, {"version": "*"}, {**lock, "sha256": {}},
+                            {**lock, "sha256": {**lock["sha256"], "arm64": "bad"}}):
+                with self.subTest(lock=invalid):
+                    path.write_text(json.dumps({**manifest, "postgis_artifacts": invalid}))
+                    self.assertIn("postgis_artifacts", "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
+
+    def test_pgdg_archive_exception_cannot_be_restored(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            feed = {**package_feed(), "id": "pgdg-archive-postgis",
+                    "url": "https://apt-archive.postgresql.org/pub/repos/apt"}
+            manifest["package_feeds"].append(feed)
+            path.write_text(json.dumps(manifest))
+            self.assertIn("retired PGDG archive", "\n".join(MODULE.verify(root, today=FIXTURE_DATE)))
 
     def fixture_root(self):
         temporary = tempfile.TemporaryDirectory()
@@ -231,6 +369,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             for image in manifest["images"]
             for surface in image["surfaces"]
         }
+        surfaces.add(str(MODULE.LOCK))
         surfaces.update(feed["surface"] for feed in manifest["package_feeds"])
         for surface in surfaces:
             source = ROOT / surface
