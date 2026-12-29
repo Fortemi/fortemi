@@ -1,9 +1,9 @@
 //! Synchronous chat handler — calls the configured generation backend directly,
 //! bypassing the job queue.
 //!
-//! GPU availability is gated by a `tokio::Semaphore` in AppState. When all
-//! permits are taken (by other chat requests or concurrent GPU usage), the
-//! endpoint returns 503 immediately rather than queuing.
+//! After model resolution and validation, generation tries to acquire a GPU
+//! permit from the `tokio::Semaphore` in AppState. If all permits are taken,
+//! the endpoint returns 503 without queuing.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -356,22 +356,11 @@ pub async fn chat_handler(
         return chat_service_unavailable("Chat provider is not reachable", 30);
     }
 
-    // 3. Try to acquire a semaphore permit (non-blocking)
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s,
-        None => {
-            return chat_service_unavailable("Chat generation backend is not available", 30);
-        }
+    let Some(semaphore) = &state.chat_semaphore else {
+        return chat_service_unavailable("Chat generation backend is not available", 30);
     };
 
-    let permit = match semaphore.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return chat_service_unavailable("Chat service is currently at capacity", 5);
-        }
-    };
-
-    // 4. Resolve model — use requested model or fall back to server default
+    // 3. Resolve and validate the model before reserving generation capacity.
     let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
@@ -379,7 +368,7 @@ pub async fn chat_handler(
     let chat_backend = target.backend.clone();
     let model_name = chat_backend.model_name();
 
-    // 6. Build conversation messages
+    // 4. Build conversation messages
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -393,6 +382,11 @@ pub async fn chat_handler(
     }
     prompt.push_str("user: ");
     prompt.push_str(input);
+
+    // 5. Only generation needs the GPU permit.
+    let Ok(permit) = semaphore.try_acquire() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
 
     debug!(
         model = model_name,
@@ -1305,17 +1299,11 @@ pub async fn chat_stream_handler(
         return chat_service_unavailable("Chat provider is not reachable", 30);
     }
 
-    // 3. Acquire an OWNED permit — held for the full stream lifetime.
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s.clone(),
-        None => return chat_service_unavailable("Chat generation backend is not available", 30),
-    };
-    let permit = match semaphore.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return chat_service_unavailable("Chat service is currently at capacity", 5),
+    let Some(semaphore) = &state.chat_semaphore else {
+        return chat_service_unavailable("Chat generation backend is not available", 30);
     };
 
-    // 4. Resolve model — requested or server default.
+    // 3. Resolve and validate the model before reserving generation capacity.
     let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
@@ -1325,7 +1313,7 @@ pub async fn chat_stream_handler(
     let chat_backend = target.backend;
     let model_name = chat_backend.model_name().to_string();
 
-    // 5. Build conversation messages (same shape as chat_handler).
+    // 4. Build conversation messages (same shape as chat_handler).
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -1339,6 +1327,11 @@ pub async fn chat_stream_handler(
     }
     prompt.push_str("user: ");
     prompt.push_str(input);
+
+    // 5. The stream task owns the permit for its full lifetime.
+    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
 
     debug!(
         model_len = chat_text_len(&model_name),
