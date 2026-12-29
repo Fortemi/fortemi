@@ -40,7 +40,7 @@ class MacOSPrerequisites(unittest.TestCase):
               *) exit 99 ;;
             esac
         """)
-        for name in ("node", "npm", "cargo", "python3", "initdb", "pg_ctl",
+        for name in ("node", "npm", "npx", "jq", "curl", "cargo", "python3", "initdb", "pg_ctl",
                      "pg_isready", "createdb", "dropdb", "psql", "postgres"):
             self.stub(name, "exit 0")
 
@@ -52,7 +52,7 @@ class MacOSPrerequisites(unittest.TestCase):
     def run_remote(self):
         job = WORKFLOW.read_text().split("  macos-arm64:", 1)[1]
         remote_path = '"mutsu-suite:${lock_helper}.prereqs"'
-        self.assertIn(f"scp scripts/ci/{CHECK.name} {remote_path}", job)
+        self.assertIn(f'scp -F "$SUITE_SSH/config" scripts/ci/{CHECK.name} {remote_path}', job)
         header, body = job.split("<<'REMOTE_SCRIPT'", 1)
         self.assertTrue(header.rstrip().endswith('"${lock_helper}.prereqs"'))
         script = body.split("\n", 1)[1].split("\n          REMOTE_SCRIPT", 1)[0]
@@ -82,10 +82,19 @@ class MacOSPrerequisites(unittest.TestCase):
         (self.bin / "initdb").unlink()
         self.assert_untouched(self.run_remote(), "/bin/initdb")
 
+    def test_ready_host_rejects_existing_build_directory(self):
+        self.env["MISSING"] = ""
+        result = self.run_remote()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(self.build.is_dir())
+        self.assertFalse((self.root / "git.log").exists())
+
     def test_ready_host_reaches_git_init(self):
+        self.build.rmdir()
         self.env["MISSING"] = ""
         result = self.run_remote()
         self.assertEqual(result.returncode, 99, result.stderr)
+        self.assertFalse(self.build.exists())
         self.assertIn("init -q", (self.root / "git.log").read_text())
 
     def test_direct_runner_checks_before_creating_work_root(self):

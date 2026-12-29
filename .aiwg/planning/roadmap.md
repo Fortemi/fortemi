@@ -1100,6 +1100,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - 2026-12-29 — #1351 raises AL-PERF01 to 20 samples, logs percentile breaches and host pressure, and retains receipts on failure. All 24 verifier tests passed locally. Hosted validation remains open.
 - 2026-12-29 — #1314 passed disposable PostgreSQL and HTTP tests for truncated uploads, client reset, worker deadline, process restart, stale ownership, lost commit replies and failed settlement. Legacy #1313 decoding remains strict.
 
+- [~] 2026-12-29 — #1355 added read-only suite preflights, run-owned Mutsu fixtures and exact-source aggregate checks on the feature branch. The three live 2.0.0/full-v1 cells and independent audit remain pending. v2026.11.3 remains NO-GO.
+
 - 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
 
 - 2026-12-29 — #1383 resolved 15 dependency review failures and verified PostGIS 3.6.4 on PostgreSQL 18.4 in the amd64 test database.

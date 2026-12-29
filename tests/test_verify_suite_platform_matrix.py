@@ -14,7 +14,9 @@ MODULE_PATH = ROOT / "scripts/ci/verify-suite-platform-matrix.py"
 SPEC = importlib.util.spec_from_file_location("suite_platform_matrix", MODULE_PATH)
 assert SPEC and SPEC.loader
 MODULE = importlib.util.module_from_spec(SPEC)
+sys.path.insert(0, str(MODULE_PATH.parent))
 SPEC.loader.exec_module(MODULE)
+sys.path.pop(0)
 
 
 COMMIT_A = "a" * 40
@@ -99,7 +101,8 @@ def platform_receipt(platform_id):
         "macos-arm64": ("macos", "arm64"),
     }[platform_id]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
+        "source_sha": MODULE.git_value(ROOT, "rev-parse", "HEAD"),
         "matrix_id": "fortemi.suite-conformance.test-v1",
         "issue": "Fortemi/fortemi#1095",
         "status": "passed",
@@ -183,7 +186,8 @@ def write_platform_bundle(root, platform_id, name=None):
         "hotm": "hotm-receipt.json",
     }.items():
         child_path = directory / filename
-        child_path.write_text(f"{platform_id}:{child}\n")
+        factory = {"authority": authority_receipt, "fortemi_react": react_receipt, "hotm": hotm_receipt}
+        child_path.write_text(json.dumps(factory[child](platform_id)))
         receipt["child_receipts"][child] = hashlib.sha256(
             child_path.read_bytes()
         ).hexdigest()
@@ -320,15 +324,7 @@ class SuitePlatformMatrixTests(unittest.TestCase):
             workflow,
         )
         self.assertIn("find_exact_file() {", workflow)
-        self.assertIn(
-            'linux_arm_receipt="$(',
-            workflow,
-        )
-        self.assertIn(
-            'linux_receipt="$(find_exact_file "$linux_artifact" '
-            'platform-receipt.json)"',
-            workflow,
-        )
+        self.assertIn("--artifact-root suite-platform-artifacts", workflow)
         self.assertNotIn(
             "*/linux-x86_64/platform-receipt.json",
             workflow,
@@ -364,9 +360,9 @@ class SuitePlatformMatrixTests(unittest.TestCase):
         )
         self.assertNotIn("pnpm_command=(corepack pnpm)", runner)
         self.assertNotIn("corepack enable", runner)
-        self.assertIn("npx playwright install chromium --with-deps", runner)
-        self.assertIn("libwebkit2gtk-4.1-dev libgtk-3-dev", runner)
-        self.assertIn("libsoup-3.0-dev libjavascriptcoregtk-4.1-dev", runner)
+        self.assertIn("npx playwright install chromium", runner)
+        self.assertNotIn("--with-deps", runner)
+        self.assertNotIn("apt-get", runner)
 
     def test_runner_serializes_shared_database_authority_tests(self):
         runner = (

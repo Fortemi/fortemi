@@ -60,11 +60,55 @@ platform and aggregate receipts but cannot hand off to documentation deployment.
 That handoff requires a successful version-tag dispatch. A branch result applies
 to the tested orchestrator and pinned participants, not a published tag.
 
-Before dispatching, confirm runner ownership and provisioning. The matrix still
-uses the existing Mutsu Colima lifecycle (including fixed-profile cleanup) and
-can install host prerequisites on its Linux and macOS runners. The deployment
-guard does not isolate those operations. Do not dispatch on a shared runner
-without an approved disposable fixture and prerequisite plan.
+## Runner prerequisites and fixture ownership (#1355)
+
+Provision shared hosts before dispatch. The preflight scripts list missing
+dependencies and exit 2 before the runner creates its scratch directory.
+Use a fresh output path. The runner refuses to replace existing output.
+
+- **Linux x86_64** needs a working Docker daemon, Git, Rust/Cargo, Node/npm/npx,
+  Python 3.11+ with jsonschema, curl, jq, build-essential, pkg-config, patchelf,
+  OpenSSL, WebKitGTK 4.1, GTK 3, Soup 3, JavaScriptCoreGTK 4.1, librsvg and
+  Ayatana AppIndicator development files. Provision Chromium runtime libraries
+  and fonts. Run `bash scripts/ci/check-suite-linux-prereqs.sh` for the executable,
+  pkg-config and dynamic library checks.
+- **Linux arm64** needs native Mutsu virtualization, Colima, Docker CLI, Git,
+  Python 3, curl and shasum. Only the disposable VM builds the suite image
+  from the builder and `build/Dockerfile.suite`. The same Linux checks run
+  inside that image with PostgreSQL clients in place of a host Docker socket.
+- **macOS arm64** needs Git, Rust/Cargo, Node/npm/npx, curl, jq, Python 3.11+
+  with venv and Homebrew with postgresql@18, postgis and pgvector.
+  `bash scripts/ci/check-suite-macos-prereqs.sh` checks the installation
+  before checkout. The job uses a private venv and PostgreSQL data directory.
+
+Neither host installs system packages during a run. Playwright downloads
+Chromium into private scratch. Mutsu jobs retain the heavyweight build lock.
+Each attempt allocates a fresh directory under `/Volumes/build/tmp` with
+`mktemp`, even on retries. The Linux VM profile, Docker configuration,
+socket, network, images and containers belong to that attempt. Exit and
+signal traps delete only the private VM and work files. The coordinator
+removes its SSH files, lock helper and receipt archive after transfer.
+If VM deletion fails, inspect the reported private Colima home before
+retrying. Never delete a shared profile to recover a suite run.
+
+## Current qualification boundary
+
+**v2026.11.3 remains NO-GO.** In [run 121661](https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121661)
+Linux x86_64 failed during database startup. Both arm64 cells and the
+aggregate were skipped and remain MISSING. Core publication alone supplies
+no consumer evidence. [#1355](https://git.integrolabs.net/Fortemi/fortemi/issues/1355)
+remains open for post-merge exact-source validation and independent audit.
+
+Run the aggregate from the exact orchestrator checkout. Version 2 platform
+receipts bind its HEAD and the pinned participant identities. The verifier
+rechecks all three child digests and contracts. PASS requires complete valid
+evidence. Failed jobs, duplicate receipts and invalid bundles are FAIL.
+Absent platform receipts and skipped jobs are MISSING. Windows is deferred
+as UNSUPPORTED. Extra unsupported receipts fail the aggregate. The workflow
+also requires the pinned HotM matrix verifier to succeed. Only three PASS
+cells for `2.0.0/full-v1` can qualify the tested source. Earlier releases,
+other profiles and the separate AIWG index and live persistence claims
+retain their existing boundaries.
 
 ## Historical delivered evidence
 
