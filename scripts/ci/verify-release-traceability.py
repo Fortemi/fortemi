@@ -215,7 +215,8 @@ def main():
     parser.add_argument("--release", action="store_true", help="require the exact audited release checkout")
     args = parser.parse_args()
     try:
-        matrix = json.loads((DOCS / "matrix.json").read_bytes(), object_pairs_hook=unique_object)
+        filename = "matrix-v2026.11.3.json" if args.release else "matrix.json"
+        matrix = json.loads((DOCS / filename).read_bytes(), object_pairs_hook=unique_object)
         for line in verify(args.root, matrix, load_receipt(), args.revision, args.release):
             print(line)
     except (ValueError, SyntaxError, OSError, subprocess.CalledProcessError) as exc:

@@ -43,6 +43,13 @@ class ReleaseTraceabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(self.head, result.stdout)
 
+    def test_release_cli_uses_frozen_links(self):
+        frozen = json.loads((trace.DOCS / "matrix-v2026.11.3.json").read_bytes())
+        with patch("sys.argv", [str(SCRIPT), "--release"]), \
+                patch.object(trace, "verify", return_value=[]) as verify:
+            self.assertEqual(trace.main(), 0)
+        verify.assert_called_once_with(ROOT, frozen, self.receipt, "HEAD", True)
+
     def test_wrong_target_commit(self):
         for revision in ("0" * 40, self.head[:8], ""):
             with self.subTest(revision=revision), self.assertRaisesRegex(ValueError, "revision mismatch"):
