@@ -220,8 +220,13 @@ async fn seed_embedding_set(admin: &sqlx::PgPool, schema: &str, tenant: Uuid, sl
 }
 
 async fn seed_note(admin: &sqlx::PgPool, schema: &str, tenant: Uuid) -> Uuid {
-    matric_db::validate_schema_name(schema).expect("fixture archive schema");
     let id = Uuid::new_v4();
+    seed_note_with_id(admin, schema, tenant, id).await;
+    id
+}
+
+async fn seed_note_with_id(admin: &sqlx::PgPool, schema: &str, tenant: Uuid, id: Uuid) {
+    matric_db::validate_schema_name(schema).expect("fixture archive schema");
     sqlx::query(&format!(
         "INSERT INTO \"{schema}\".note \
          (id, tenant_id, format, source, created_at_utc, updated_at_utc) \
@@ -232,7 +237,6 @@ async fn seed_note(admin: &sqlx::PgPool, schema: &str, tenant: Uuid) -> Uuid {
     .execute(admin)
     .await
     .expect("seed valid in-tenant note for closed-route proof");
-    id
 }
 
 fn request(method: Method, path: &str, archive: &str, scope: &str) -> axum::http::Request<Body> {
@@ -1734,7 +1738,9 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
         .await
         .expect("connect powerless fixture runtime role");
     let tenant_a = Uuid::new_v4();
+    let tenant_b = Uuid::new_v4();
     bootstrap_tenant(&admin, tenant_a, &format!("jobmove-a-{tenant_a}")).await;
+    bootstrap_tenant(&admin, tenant_b, &format!("jobmove-b-{tenant_b}")).await;
     let archives = matric_db::administrative::AdministrativeExecutor::new(admin.clone(), &runtime)
         .await
         .expect("create tenant-aware archive executor");
@@ -1754,12 +1760,22 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
         )
         .await
         .expect("create second synthetic tenant A archive");
+    let archive_b = archives
+        .create_archive(
+            tenant_b,
+            &format!("jobmove-b-{}", Uuid::new_v4().simple()),
+            None,
+        )
+        .await
+        .expect("create synthetic tenant B archive");
     assert_ne!(archive_a.schema_name, "public");
 
     let note_id = seed_note(&admin, &archive_a.schema_name, tenant_a).await;
     let purge_note_id = seed_note(&admin, &archive_a.schema_name, tenant_a).await;
+    seed_note_with_id(&admin, "public", tenant_a, purge_note_id).await;
     let same_collection = seed_collection(&admin, &archive_a.schema_name, tenant_a).await;
     let other_collection = seed_collection(&admin, &archive_other.schema_name, tenant_a).await;
+    let foreign_collection = seed_collection(&admin, &archive_a.schema_name, tenant_b).await;
 
     // Single-tenant dedicated deployments run application state on a pool whose
     // connections are bound to the deployment tenant, while the per-request
@@ -1827,7 +1843,8 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
         .archives
         .contains_key(&archive_a.schema_name));
 
-    // A missing archive is refused exactly like GET /archives/{name}.
+    // Another tenant's archive must be indistinguishable from a missing one,
+    // whether addressed by name or by schema.
     let missing = "no-such-archive";
     let baseline = app
         .clone()
@@ -1845,21 +1862,24 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
         "baseline {baseline}"
     );
     for action in ["pause", "resume"] {
-        let status = app
-            .clone()
-            .oneshot(request(
-                Method::POST,
-                &format!("/api/v1/jobs/{action}/{missing}"),
-                archive,
-                admin_scope,
-            ))
-            .await
-            .expect("missing archive response")
-            .status();
-        assert_eq!(
-            status, baseline,
-            "{action} missing archive must match /archives/{{name}}"
-        );
+        for target in [missing, &archive_b.name, &archive_b.schema_name] {
+            let status = app
+                .clone()
+                .oneshot(request(
+                    Method::POST,
+                    &format!("/api/v1/jobs/{action}/{target}"),
+                    archive,
+                    admin_scope,
+                ))
+                .await
+                .expect("unavailable archive response")
+                .status();
+            assert_eq!(
+                status, baseline,
+                "{action} {target} must match a missing archive"
+            );
+        }
+        assert!(!pause_state.is_archive_paused(&archive_b.schema_name).await);
     }
 
     // A non-admin principal is refused even for an existing archive.
@@ -1927,6 +1947,13 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
     .await
     .expect("count purged note");
     assert_eq!(remaining, 0, "purged note must be gone from its archive");
+    let public_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM public.note WHERE id = $1)")
+            .bind(purge_note_id)
+            .fetch_one(&admin)
+            .await
+            .expect("check public note");
+    assert!(public_exists, "purge must preserve the same ID in public");
 
     // Move into a same-archive collection is admitted and applied.
     let moved = app
@@ -1951,9 +1978,9 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
     .expect("read back moved note");
     assert_eq!(placed, Some(same_collection));
 
-    // A collection in another archive, or one that does not exist, is refused
-    // and leaves the membership unchanged.
+    // Both tenant and archive must match, even for a valid collection ID.
     for (label, target) in [
+        ("cross-tenant", foreign_collection),
         ("cross-archive", other_collection),
         ("missing", Uuid::new_v4()),
     ] {
@@ -2025,6 +2052,10 @@ async fn hosted_archive_job_control_purge_and_note_move_live_db() {
         .drop_archive(tenant_a, &archive_other.name)
         .await
         .expect("drop second archive");
+    archives
+        .drop_archive(tenant_b, &archive_b.name)
+        .await
+        .expect("drop tenant B archive");
     tenant_pool.close().await;
     runtime.close().await;
     sqlx::query(&format!("DROP OWNED BY {role}"))

@@ -84651,6 +84651,16 @@ not-json
     }
 
     #[test]
+    fn delete_attachment_openapi_reports_200_instead_of_204() {
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(&openapi_yaml_with_problem_contract()).expect("generated OpenAPI");
+        let responses =
+            &document["paths"]["/api/v1/attachments/{attachment_id}"]["delete"]["responses"];
+        assert!(responses.get("200").is_some());
+        assert!(responses.get("204").is_none());
+    }
+
+    #[test]
     fn manual_note_link_openapi_is_typed_authorized_and_dispositioned() {
         let generated: serde_yaml::Value =
             serde_yaml::from_str(&openapi_yaml_with_problem_contract()).expect("generated OpenAPI");
