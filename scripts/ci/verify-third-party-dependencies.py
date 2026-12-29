@@ -126,10 +126,12 @@ def validate_review(
     errors: list[str],
 ) -> None:
     reviewed = parse_date(item.get("reviewed_at"), f"{label}.reviewed_at", errors)
+    if reviewed is not None and reviewed > today:
+        errors.append(f"{label}.reviewed_at is in the future relative to {today}")
     cadence = item.get("update_cadence_days")
     if not isinstance(cadence, int) or cadence <= 0:
         errors.append(f"{label}.update_cadence_days must be a positive integer")
-    elif reviewed is not None and reviewed + dt.timedelta(days=cadence) < today:
+    elif reviewed is not None and (today - reviewed).days > cadence:
         errors.append(f"{label} review is stale")
 
 
@@ -187,6 +189,9 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
 
     if manifest.get("schema_version") != 1:
         errors.append(f"{MANIFEST}: schema_version must be 1")
+    reviewed = parse_date(manifest.get("reviewed_at"), "manifest.reviewed_at", errors)
+    if reviewed is not None and reviewed > today:
+        errors.append(f"manifest.reviewed_at is in the future relative to {today}")
     images = manifest.get("images")
     feeds = manifest.get("package_feeds")
     internal_patterns = manifest.get("internal_image_patterns")

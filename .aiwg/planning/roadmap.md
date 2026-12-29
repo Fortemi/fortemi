@@ -59,8 +59,9 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
 - [x] #1364 verified the Keycloak 26.8.2 digest and passed setup and all
   21 reference-realm cases on linux/amd64. The trust document records the
   exact command and case list.
-- [~] Both verifiers returned zero errors on 2026-12-29. The combined branch
-  passed 47 policy tests and the local Docker bundle exposure workflow step.
+- [~] Both verifiers returned zero errors on 2026-12-29. After merging #1390
+  into the local #1391 branch, all 41 dependency and sidecar tests and
+  18 bundle exposure tests passed along with the local Compose checks.
   Independent review, delivery and hosted CI remain open.
 
 Run both checks in the **Check Docker bundle exposure policy** step of
