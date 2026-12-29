@@ -1,0 +1,138 @@
+{
+  "schema": "keycloak-source-candidate-review-v1",
+  "issue": "Fortemi/fortemi#1364",
+  "base": "a2cb87bc40283b4a89ad8a0f29a5fcc4018f3556",
+  "reviewed_at": "2026-12-15",
+  "status": "source-candidate-only; runtime acceptance on hold",
+  "trigger": {
+    "ci_run": 136752,
+    "lint_job": 284695,
+    "failure": "images[11] review is stale",
+    "source": "operator-supplied exact-head failure"
+  },
+  "candidate": {
+    "id": "keycloak-reference-realm",
+    "reference": "quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
+    "role": "ci-only",
+    "previous_reviewed_at": "2026-11-13",
+    "update_cadence_days": 30,
+    "disposition": "Update active source pins; retain existing boundaries, mirror and rollback policy. Acceptance pending."
+  },
+  "local_inspection": {
+    "operation": "Read supplied files, hash raw index bytes, inspect JSON descriptors and copy bytes; no network requests or image execution.",
+    "source": ".handoff/keycloak-candidate.json",
+    "retained_manifest": "docs/evidence/container-dependency-review-20261215/keycloak-reference-realm.manifest.json",
+    "manifest_sha256": "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
+    "bytes": 2364,
+    "byte_identical_copy": true,
+    "media_type": "application/vnd.oci.image.index.v1+json",
+    "required_descriptors": [
+      {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": "sha256:0b4b4b816b16e81ffaac5d1db0860e8ec41a490e8d28b1a0a8493d8dd34e8ab4",
+        "size": 1056,
+        "platform": {
+          "architecture": "amd64",
+          "os": "linux"
+        }
+      },
+      {
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "digest": "sha256:a56e05906479782241d781a3a309de096c47b3ffad5efdc7af6391af29a3fb04",
+        "size": 1056,
+        "platform": {
+          "architecture": "arm64",
+          "os": "linux"
+        }
+      }
+    ],
+    "scope": "Published OCI index bytes only; descriptor presence does not verify child manifests, layers, platform executability or signatures."
+  },
+  "parent_reported_public_observations": {
+    "observed_date_utc": "2026-12-15",
+    "source": "Operator-supplied parent review; not independently re-fetched in this bounded change. Retained index alone does not establish tag binding or release freshness.",
+    "tag_manifest": "https://quay.io/v2/keycloak/keycloak/manifests/26.8.2",
+    "digest_manifest": "https://quay.io/v2/keycloak/keycloak/manifests/sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
+    "quay_repository": "https://quay.io/repository/keycloak/keycloak",
+    "release_list": "https://github.com/keycloak/keycloak/releases",
+    "release": "https://github.com/keycloak/keycloak/releases/tag/26.8.2",
+    "findings": [
+      "Tag and immutable-digest lookups returned identical raw index bytes matching the selected digest; Quay tag metadata agreed.",
+      "linux/amd64 and linux/arm64 descriptors were present.",
+      "The public GitHub release list returned 26.8.2 as newest non-prerelease; upstream documented security fixes.",
+      "The first direct digest request returned HTTP 404; a subsequent read-only direct lookup succeeded with identical bytes. Uninterrupted availability is not established."
+    ]
+  },
+  "advisory_metadata": {
+    "source": ".handoff/keycloak-advisories.json",
+    "sha256": "sha256:33c7a452190ce3fe20e59af790f6c28ec54179529c970d1b9aeacfac6812d416",
+    "use": "Read-only concern metadata; no exploit development, reproduction or vulnerability qualification.",
+    "concerns": [
+      {
+        "id": "GHSA-xpwp-2pcm-8xq3",
+        "cve": "CVE-2026-90997",
+        "url": "https://github.com/keycloak/keycloak/security/advisories/GHSA-xpwp-2pcm-8xq3",
+        "finding": "Snapshot lists >= 26.7.0, < 26.7.4 for keycloak-model-jpa, including the old 26.7.3 version. This is not an assessment of installed packages."
+      },
+      {
+        "id": "GHSA-f8m4-v488-rmrm",
+        "cve": "CVE-2026-16443",
+        "url": "https://github.com/keycloak/keycloak/security/advisories/GHSA-f8m4-v488-rmrm",
+        "finding": "Snapshot includes suspicious < 26.37.1 for keycloak-services; read literally it includes 26.8.2. Interpretation remains unresolved; no correction or vulnerability-free conclusion is inferred."
+      },
+      {
+        "finding": "Patched-version fields are null and some package identifiers are blank; this snapshot is not a complete image vulnerability assessment."
+      }
+    ]
+  },
+  "decision_evidence_limits": [
+    "Locked source: only the exact 26.8.2 tag@sha256 candidate at the stated detached base is proposed; no signed delivery, merge or publication occurred.",
+    "Published digest scope: local inspection establishes only retained OCI index byte identity and descriptor presence; upstream tag/release observations are parent-reported. No layer scan, signature verification, uninterrupted availability or vulnerability-free image claim.",
+    "Tests not run: no tests, builds, static guard scripts, network requests, Docker, services, production probes or workflow dispatches ran; main, CI and suite status are not established.",
+    "Compatibility pending: separately admitted static guard check, isolated exact-image reference-realm compatibility receipt and independent review remain required before signed PR delivery."
+  ],
+  "next_acceptance": [
+    "Separately admitted static guard check.",
+    "Isolated reference-realm compatibility receipt using the exact candidate image.",
+    "Independent review alongside those gates before signed PR delivery."
+  ],
+  "bounded_local_inspection": {
+    "scope": "File metadata, raw-byte hashes, JSON parsing and source-text comparisons only; no repository guards or tests were executed.",
+    "results": [
+      {
+        "id": "locked-base-and-path-scope",
+        "exit_code": 0,
+        "finding": "HEAD is detached at the requested base. Five tracked paths changed; two evidence files created, all within allowedPaths. Existing unrelated untracked bootstrap files were left untouched."
+      },
+      {
+        "id": "retained-index-identity",
+        "exit_code": 0,
+        "finding": "Copy equals supplied 2364 bytes and matches selected SHA-256; OCI index has linux/amd64 and linux/arm64 descriptors."
+      },
+      {
+        "id": "source-text-preservation",
+        "exit_code": 0,
+        "finding": "Inventory differs only in the candidate tag, digest, immutable reference and review date. Harness and negative regression fixture differ only in their pin literals; assertions and case behavior were not changed. Only the Keycloak digest-inventory row changed."
+      },
+      {
+        "id": "historical-evidence-preservation",
+        "exit_code": 0,
+        "finding": "Trust documentation retains the original bytes as a prefix. No historical evidence, cases, roles, isolation, rollout, workflows, vault or package policy files changed. Advisory input hash is unchanged."
+      },
+      {
+        "id": "diff-whitespace",
+        "exit_code": 0,
+        "finding": "git diff --check returned exit code 0."
+      }
+    ]
+  },
+  "touched_paths": [
+    "docker/third-party-dependencies.json",
+    "ci/digests.txt",
+    "scripts/test-keycloak-reference-realm.sh",
+    "tests/test_verify_third_party_dependencies.py",
+    "docs/content/container-dependency-trust.md",
+    "docs/evidence/container-dependency-review-20261215/keycloak-reference-realm.manifest.json",
+    "docs/evidence/container-dependency-review-20261215/receipt.json"
+  ]
+}

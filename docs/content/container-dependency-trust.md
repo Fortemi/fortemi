@@ -31,10 +31,10 @@ unsupported platforms, and CPU/CUDA graph mismatches.
 | pgvector PostgreSQL 18 | Bundle/test runtime base | Database files and runtime package sources |
 | Debian, Node, Python, Rust | Runtime/build bases | Files copied into release images or trusted build execution |
 
-The manifest also classifies the Docker Debian package feed used only by the CI
-builder. NodeSource is not a bundle or builder input: Node and npm are copied
-from the reviewed, digest-pinned Docker Official Image instead of adding that
-external repository.
+The verifier also checks the CI builder's Docker CLI and Buildx artifacts in
+`docker/builder-packages.json` against `build/Dockerfile.builder`. Node and npm
+come from the reviewed, digest-pinned Docker Official Image. Neither the bundle
+nor the builder uses NodeSource.
 
 ## Disabled Autoheal
 
@@ -62,6 +62,52 @@ Re-enablement requires a reviewed replacement, restoration of the
 small service block from Git history and its inventory entry, and coordinated
 updates to the installer, preflight, tests, and operator guidance. Docker socket
 access remains root-equivalent host control even with a read-only mount.
+
+## Builder Package Review (2026-12-28)
+
+Fortemi/fortemi#1365 retires `docker-debian-ci`. Its exception expired on
+2026-12-22 without renewal. Fortemi CI maintainers review the four artifacts
+every 90 days. The builder mounts the lock read-only, verifies its SHA-256,
+then checks both local packages against the selected architecture, hashes,
+names and versions before running `dpkg -i`. It adds no Docker APT source or key.
+
+On December 28, `gpgv` verified Docker's [Bookworm InRelease](https://download.docker.com/linux/debian/dists/bookworm/InRelease)
+dated 2026-12-16 21:53:10 UTC. The primary fingerprint in `VALIDSIG` matched
+`9DC858229FC7DD38854AE2D88D81803C0EBFCD88`. Both uncompressed stable indexes
+matched the signed SHA-256 entries. For each exact package version we resolved
+`Filename` against `https://download.docker.com/linux/debian/`, downloaded the
+file and checked its size, SHA-256 and control fields.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| InRelease | `c0fa422a8eefcd3b4b60094fbe895fcc981d322b4e15dba653983cefb7f13ffd` |
+| [amd64 Packages](https://download.docker.com/linux/debian/dists/bookworm/stable/binary-amd64/Packages) | `3cc169020b629ef88275bcfa01c8c52a7c9d475c7831a8612572e903655d782e` |
+| [arm64 Packages](https://download.docker.com/linux/debian/dists/bookworm/stable/binary-arm64/Packages) | `ecaab451c1f1c3b35fa2a4c77ba68c84d81ab4748730a844136f274acc157d3d` |
+| amd64 docker-ce-cli | `23585389cd1f92d7b2a61e0127a93c11011261aadf7fdf83e28a7817bd89e0aa` |
+| arm64 docker-ce-cli | `50c7e64dec8530341f9137613e4b8127c5269f3d45219dcf1a197cd8ef5b8512` |
+| amd64 docker-buildx-plugin | `4c8cea81b803b004e95ab646743a6c5f1d5dae19ff69f7fdced5a32299ce8383` |
+| arm64 docker-buildx-plugin | `26012080cd0b07ffd1cbc57059db87ed4f2388082213800ff234cddbddcd61ca` |
+
+Both indexes retain `docker-ce-cli=5:29.9.3-1~debian.12~bookworm` and
+`docker-buildx-plugin=0.38.1-1~debian.12~bookworm`. Buildx 0.38.1 includes the
+[basename](https://github.com/docker/buildx/security/advisories/GHSA-rghq-x9hf-hc3r)
+and [multi-target](https://github.com/docker/buildx/security/advisories/GHSA-xg6v-cv2h-2w5h)
+Bake fixes. The Bake and rawjson prohibitions remain in force. Docker lists
+further Go and networking updates in [29.10.2](https://docs.docker.com/engine/release-notes/29/#29102).
+Assess these separately before publication. This change preserves the existing
+versions and leaves host tooling and the published builder unchanged.
+
+The local amd64 image reported Docker 29.9.3 and Buildx v0.38.1 with both exact
+versions in the TSV. The identical CLI negotiated API 1.55 with Engine 29.6.2.
+Native arm64 execution remains pending on mutsu.
+
+For updates, repeat signature, index, package and advisory checks. Update
+the lock, its `sha256sum` in the Dockerfile and the two version arguments
+together. Rerun the verifier and qualify both architectures. For rollback,
+select the last qualified builder by immutable digest or restore its reviewed
+lock and Dockerfile together. Recheck `docker --version`, `docker buildx version`
+and `/usr/share/fortemi/builder-third-party-packages.tsv` before use. If an
+artifact disappears, stop the build and keep the expired feed disabled.
 
 ## Builder Feed Review (2026-11-22)
 
@@ -456,3 +502,174 @@ hosted-strict documentation contract. Root must still verify signed archive
 metadata, amd64/arm64 package resolution (including the scripts package),
 bundle/testdb builds, and PostGIS extension loading on the pinned base. This
 review does not claim fresh SBOM, vulnerability or runtime qualification.
+
+## Container review 2026-12-29
+
+For #1383, raw Docker Hub and GHCR responses fetched by digest for all eleven
+images below matched the full SHA-256 values in the inventory and the bytes in
+`docs/evidence/container-dependency-review-20261128/*.manifest.json`. The
+amd64 child manifests and configs also matched their parent descriptors.
+Only the two Rust and two Speaches tags still resolved to the pinned digests.
+Keep using the immutable references. The table gives digest prefixes in
+manifest order and the disposition of the upstream advisory review.
+
+**Urgent follow-up.** Keep the optional llama.cpp and workstation Ollama
+endpoints isolated from untrusted clients pending qualified upgrades. The
+review date records findings, including outstanding risk. It does not clear
+these images for deployment or attest to every installed package.
+
+| Image | Verified pin | Advisory findings and action |
+|---|---|---|
+| Rust 1.92.0 slim | `f1f73538ebe6` | [Cargo extraction advisory](https://blog.rust-lang.org/2026/05/25/cve-2026-5223/) fixed in 1.96. The lock uses crates.io for registry packages. Keep alternative registries disabled until the toolchain upgrade. |
+| Debian Bookworm slim | `7b140f374b28` | The July 13 amd64 base has APT 2.6.1. [CVE-2026-109518](https://security-tracker.debian.org/tracker/CVE-2026-109518) requires immediate attention for HTTP builds with retries. Move to 2.6.2 or disable APT retries before package installs. The two database builds below apply this mitigation. The API build still needs remediation. |
+| pgvector 0.8.5 / PostgreSQL 18.4 | `12a379b47ad6` | Prioritize #1344. [PostgreSQL 18.7](https://www.postgresql.org/support/security/18/) fixes row-security and extension issues (CVE-2026-120154 and CVE-2026-120153). [pgvector 0.8.7](https://github.com/pgvector/pgvector/blob/master/CHANGELOG.md) fixes an IVFFlat build overflow. Test the database and extension upgrade together. |
+| Node 22.23.1 | `6c74791e557c` | Schedule [22.24.0](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases) for HTTP/2 and TLS fixes. The [critical JSON.parse notice](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability) explicitly excludes 22. |
+| Rust 1.92.0 builder | `e90e846de412` | Same registry constraint as slim. [Cargo sparse registry handling](https://blog.rust-lang.org/2026/05/25/cve-2026-5222/) also requires 1.96 for the fix. Upgrade both build paths together. |
+| Python 3.12.13 | `57cd7c3a7a27` | Rebuild both sidecars on a patched 3.12 base. [3.12.14](https://www.python.org/downloads/release/python-31214/) includes tar extraction fixes. Avoid untrusted archives. |
+| Redis 7.4.9 | `6ab0b6e73817` | [7.4.10–12](https://github.com/redis/redis/blob/7.4/00-RELEASENOTES) fix RESTORE, RDB loading and cluster issues. Prioritize a patch refresh. The default cache has no published port or cluster mode. Do not allow untrusted cache clients or dumps. |
+| Speaches CUDA 12.6.3 | `c0da392c37e7` | [CVE-2026-112145](https://nvd.nist.gov/vuln/detail/CVE-2026-112145) concerns a [diarization change](https://github.com/speaches-ai/speaches/commit/870e1e16a73452496e99d49f759eabd692a8e0e0) from March 2026, after this September 2025 build. No immediate bump identified for that notice. Restrict the standalone published port. |
+| Speaches CPU | `21e3df06d842` | Also built September 19, 2025, before the affected change. Same assessment for the CPU profile. |
+| Ollama 0.32.1 | `6345fbc18bd7` | Docker Hub's version tag matched the digest. [CVE-2026-103663](https://cert.pl/en/posts/2026/10/CVE-2026-103663/) affects model pulls. Upgrade urgently to a tested release with the 0.35.0 fix or later. Preserve the loopback binding and restrict pulls. |
+| llama.cpp b10068 | `b832a7b7252a` | The optional overlay publishes 8080. [CVE-2026-107183](https://www.vulncheck.com/advisories/llama-cpp-before-b11393-use-after-free-via-common-chat-peg-mapper-chat-parser) affects this HTTP server. Upgrade urgently beyond the affected range (fixed in b11393), checking [later server advisories](https://nvd.nist.gov/vuln/detail/CVE-2026-131837) before selection. |
+
+These pins remain unchanged pending compatibility tests. Review the Compose
+defaults, CI digest assertions and mirror references together on replacement.
+The review used upstream notices, NVD, Debian's security tracker and the
+[December 28 CISA catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog).
+Absence from that catalog does not establish safety.
+
+## Python sidecar review 2026-12-29
+
+Both requirements files and both locks matched the full SHA-256 identities in
+`docker/python-sidecar-locks.json`. The verifier checked exact direct versions,
+wheel-only hashed installs, feed URLs, backend constraints and CI platforms.
+Compared the lock allowlists with published SHA-256 metadata on PyPI and the
+PyTorch CPU and cu126 indexes. All 1,004 GLiNER hashes (52 packages, amd64
+and arm64) and 2,062 pyannote hashes (119 packages, amd64) matched. This
+checks published metadata without downloading or executing the wheels.
+
+[OSV batch queries](https://google.github.io/osv.dev/post-v1-querybatch/) for
+139 distinct PyPI name/version pairs returned notices for 15 pairs. Both
+graphs have findings for certifi and filelock. GLiNER also has setuptools
+83.0.0, Starlette and Transformers findings. pyannote also has aiohttp,
+lightning, Mako, multidict, opentelemetry-api, Pillow, pytorch-lightning,
+setuptools 81.0.0, torch and urllib3 findings. Advisory aliases can overlap.
+
+Prioritize [Transformers 5.1.0](https://osv.dev/vulnerability/GHSA-29pf-2h5f-8g72)
+and [Lightning 2.6.5](https://osv.dev/vulnerability/GHSA-qqmf-gpg7-g8gw)
+because both services load models at startup. Restrict models and checkpoints
+to trusted sources. The notices identify fixes in 5.3.0 and 2.6.6 respectively.
+Review [torch 2.11.0](https://osv.dev/vulnerability/GHSA-rrmf-rvhw-rf47)
+with torchaudio, CUDA 12.6 and TorchCodec before changing pyannote. Package
+matches alone do not prove reachability. This review retains both graphs and
+the 30-day cadence pending regeneration, advisory recheck and runtime tests.
+
+## PostGIS archive retirement 2026-12-29
+
+The mutable archive feed and its exception ended with #1383. For
+`3.6.4+dfsg-2.pgdg12+1`, gpgv verified the December 28
+[InRelease](https://apt-archive.postgresql.org/pub/repos/apt/dists/bookworm-pgdg-archive/InRelease)
+with primary fingerprint `B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8`.
+Its SHA-256 was `95b68a4431ad15cab739793061ff570907b9a40744fa439e5013e0ab69a7e48b`.
+Both signed `main/binary-*/Packages.bz2` hashes matched. Downloaded
+`postgresql-18-postgis-3` for amd64 and arm64 and the common
+`postgresql-18-postgis-3-scripts` package matched the indexed SHA-256
+values recorded under `postgis_artifacts`. Both indexes agree on the
+architecture-independent scripts file.
+
+APT simulations used each pinned platform's dpkg status and only Debian
+Bookworm, updates and security. PostgreSQL 18.4 was already installed.
+Beyond the two local packages, 81 packages on amd64 and 80 on arm64 came
+from Debian, with zero upgrades or removals. Neither build needs another
+PGDG package. Both remove the inherited active PGDG source before APT runs.
+`apt-helper download-file` checks the expected SHA-256 before local
+installation. A deliberately incorrect hash failed with a hash mismatch.
+
+The amd64 test database loaded PostGIS 3.6.4, vector 0.8.5 and pg_trgm 1.6.
+A spatial query returned `POINT(1 2)`. The isolated bundle runtime stage through
+the PostGIS step installed both packages when enabled and neither when disabled
+(OCR and FFmpeg off). Arm64 verification covered artifacts
+and resolution only. For future updates repeat the signature, index and file
+checks and update the manifest and both Dockerfiles together. Roll back
+to the prior reviewed image if acceptance fails. Keep the PostgreSQL and
+PostGIS upgrade coordinated under #1344.
+
+## Keycloak reference-realm source candidate review 2026-12-15
+
+Fortemi #1364 replaces the CI-only `26.7.3` pin with
+`quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406`
+as a source candidate. The initial review took place on **2026-12-15**. The
+30-day cadence and existing privilege, mirror and rollback policies remain.
+The earlier review above remains historical evidence.
+
+The supplied upstream review reports public read-only checks on 2026-12-15 UTC against
+[Quay](https://quay.io/repository/keycloak/keycloak) by tag and immutable digest:
+raw index bytes and SHA-256 matched, tag metadata agreed, and linux/amd64 and
+linux/arm64 descriptors were present. The first direct digest request returned
+HTTP 404; a later read-only direct lookup succeeded with identical bytes.
+This does not establish uninterrupted availability. The supplied
+[GitHub release-list](https://github.com/keycloak/keycloak/releases) review
+identified [26.8.2](https://github.com/keycloak/keycloak/releases/tag/26.8.2)
+as the newest non-prerelease and reported upstream security fixes.
+The supplied index is copied byte-for-byte with its scoped receipt under
+`docs/evidence/container-dependency-review-20261215/`; local inspection checked its
+raw hash and descriptors without network requests.
+
+Advisory metadata is concern-only: GHSA-xpwp-2pcm-8xq3 / CVE-2026-90997 lists
+the old `26.7.3` version in an affected range. GHSA-f8m4-v488-rmrm /
+CVE-2026-16443 includes a suspicious `< 26.37.1` range that numerically includes
+the candidate; its interpretation remains unresolved. Missing patched-version
+fields and this snapshot cannot establish vulnerability freedom. Index identity
+does not establish layer contents, signature verification or runtime compatibility.
+
+The December 15 source review did not include builds or tests. Its original
+receipt records the outstanding runtime and independent review requirements.
+
+## Keycloak 26.8.2 runtime verification 2026-12-29
+
+For #1364, both [the Quay tag](https://quay.io/v2/keycloak/keycloak/manifests/26.8.2)
+and [the immutable digest](https://quay.io/v2/keycloak/keycloak/manifests/sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406)
+returned the same 2,364 bytes as the December 15 OCI index. Docker pulled that
+digest and reported version 26.8.2 on linux/amd64. The CI-only inventory
+review dated 2026-12-29 is valid through 2027-01-28 on the 30-day cadence.
+
+The static realm check and eight unit tests passed. The self-test rejected
+all 29 invalid fixtures. On `noodle`, the following command exited 0 using
+the shipped realm, claim policy and locally built test database.
+
+```sh
+TMPDIR=/var/tmp/fortemi-rm CARGO_TARGET_DIR=/var/tmp/fortemi-rm/cargo-target bash scripts/test-keycloak-reference-realm.sh
+```
+
+The harness reports setup separately from its 21 cases.
+
+```text
+[keycloak-it] PASS: verified TLS, unmodified realm import, users and service setup
+[keycloak-it] PASS: JWKS contains non-signing key
+[keycloak-it] PASS: public protected-resource metadata /
+[keycloak-it] PASS: public protected-resource metadata /mcp
+[keycloak-it] PASS: public 404 /.well-known/oauth-authorization-server
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/unknown
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/mcp%2F
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/mcp/
+[keycloak-it] PASS: MCP public protected-resource metadata
+[keycloak-it] PASS: MCP external mode authorization-server metadata 404
+[keycloak-it] PASS: MCP unauthenticated POST metadata challenge
+[keycloak-it] PASS: claude-code tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: claude-code tester /me role mapping and ceiling
+[keycloak-it] PASS: claude-code tester MCP initialize
+[keycloak-it] PASS: fortemi-cli tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: fortemi-cli tester /me role mapping and ceiling
+[keycloak-it] PASS: fortemi-cli admin-tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: fortemi-cli admin-tester /me role mapping and ceiling
+[keycloak-it] PASS: service client credentials + audience
+[keycloak-it] PASS: service /me kind and scopes
+[keycloak-it] PASS: service MCP insufficient_scope
+[keycloak-it] PASS: no tokens/passwords/client secrets in API, MCP or script output
+[keycloak-it] 21 passed, 0 failed
+[keycloak-it] PASS: Keycloak reference realm
+```
+
+This receipt covers local linux/amd64 compatibility. Independent review,
+hosted CI and comprehensive Tests remain pending. The advisory questions
+from the December 15 review remain open.
