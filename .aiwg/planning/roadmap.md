@@ -45,6 +45,10 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
+## Synthetic assurance
+
+- [~] #1356 — [Offline evidence rehearsal](../../docs/ops/synthetic-assurance.md) and reconciliation matrix added. Independent controls and authorized live deployment readback remain open.
+
 ## CI recovery for dependency reviews (#1367)
 
 - [x] Reconcile both checks for December 28 and 29, 2026, for #1364 and #1365.
@@ -1088,6 +1092,7 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1356 added synthetic manifest replay and a fail-closed readiness gate. Seven offline tests passed.
 
 - 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
 

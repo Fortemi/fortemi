@@ -1,0 +1,230 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://fortemi.com/contracts/assurance/1.0.0/manifest.schema.json",
+  "title": "Fortemi synthetic assurance evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "source_commit",
+    "workspace_release",
+    "fixture_image_sha256",
+    "config_profile",
+    "trust_boundary",
+    "command",
+    "inputs",
+    "controls"
+  ],
+  "properties": {
+    "version": {
+      "const": "1.0.0"
+    },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "maxLength": 40
+    },
+    "workspace_release": {
+      "type": "string",
+      "pattern": "^[0-9]{4}[.][0-9]{1,2}[.][0-9]{1,5}$",
+      "maxLength": 13
+    },
+    "fixture_image_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "maxLength": 64
+    },
+    "config_profile": {
+      "const": "offline-v1"
+    },
+    "trust_boundary": {
+      "const": "synthetic only, no deployment access"
+    },
+    "command": {
+      "enum": [
+        "python3 scripts/assurance/evidence.py generate PACKAGE intact",
+        "python3 scripts/assurance/evidence.py generate PACKAGE altered",
+        "python3 scripts/assurance/evidence.py generate PACKAGE skip"
+      ]
+    },
+    "inputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fixture"
+      ],
+      "properties": {
+        "fixture": {
+          "enum": [
+            "intact",
+            "altered",
+            "skip"
+          ]
+        }
+      }
+    },
+    "controls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "1314",
+        "1139",
+        "1141",
+        "1099",
+        "1353",
+        "1348",
+        "1350",
+        "1378",
+        "1355",
+        "1357",
+        "1358",
+        "1359",
+        "deployment-readback",
+        "physical-media",
+        "fixture-integrity"
+      ],
+      "properties": {
+        "1314": {
+          "const": {
+            "owner": "storage",
+            "expected": "Interrupted imports recover durably after restart",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1139": {
+          "const": {
+            "owner": "operations",
+            "expected": "Clean restore meets measured RPO and RTO",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1141": {
+          "const": {
+            "owner": "performance",
+            "expected": "Bounded production load stays within approved limits",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1099": {
+          "const": {
+            "owner": "inference",
+            "expected": "Live inference failures follow documented fallback and error paths",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1353": {
+          "const": {
+            "owner": "auth",
+            "expected": "Expiry regression passes repeated timing runs",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1348": {
+          "const": {
+            "owner": "search",
+            "expected": "Search latency meets the agreed workload budget",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1350": {
+          "const": {
+            "owner": "security",
+            "expected": "Egress policy covers every inference destination",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1378": {
+          "const": {
+            "owner": "inference",
+            "expected": "Effective Ollama endpoint matches the approved destination",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1355": {
+          "const": {
+            "owner": "release",
+            "expected": "Suite runs across the supported environments",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1357": {
+          "const": {
+            "owner": "security",
+            "expected": "Expired advisory exceptions block release",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1358": {
+          "const": {
+            "owner": "incident-response",
+            "expected": "DFIR evidence custody is documented and verified",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "1359": {
+          "const": {
+            "owner": "release",
+            "expected": "Requirements link to tests and release evidence",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "deployment-readback": {
+          "const": {
+            "owner": "operations",
+            "expected": "Authorized live readback matches release, image and configuration",
+            "status": "NOT RUN",
+            "actual": "No authorized evidence collected"
+          }
+        },
+        "physical-media": {
+          "const": {
+            "owner": "operations",
+            "expected": "Inventory physical media",
+            "status": "NOT APPLICABLE",
+            "actual": "Synthetic byte fixture only"
+          }
+        },
+        "fixture-integrity": {
+          "oneOf": [
+            {
+              "const": {
+                "owner": "release",
+                "expected": "Fixture SHA-256 matches reference",
+                "status": "PASSED",
+                "actual": "match"
+              }
+            },
+            {
+              "const": {
+                "owner": "release",
+                "expected": "Fixture SHA-256 matches reference",
+                "status": "FAILED",
+                "actual": "mismatch"
+              }
+            },
+            {
+              "const": {
+                "owner": "release",
+                "expected": "Fixture SHA-256 matches reference",
+                "status": "NOT RUN",
+                "actual": "skipped"
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
