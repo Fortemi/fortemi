@@ -24,7 +24,7 @@ NOT_CONFIGURED_SCHEMA = "fortemi.asset-lifecycle.approved-budget-receipt.v1"
 PERF_SCHEMA = "fortemi.asset-lifecycle.perf-receipt.v1"
 STATISTICAL_NAME = "observed-percentiles.json"
 STATISTICAL_SCHEMA = "fortemi.asset-lifecycle.observed-percentiles.v1"
-STATISTICAL_SAMPLE_COUNT = 5
+STATISTICAL_SAMPLE_COUNT = 20
 TUS_MEMORY_SCHEMA = "fortemi.asset-lifecycle.tus-memory-receipt.v1"
 PROFILE = "2.0.0/full-v1"
 PERCENTILES = ("p50", "p95", "p99")
@@ -250,7 +250,7 @@ def load_policy(failures: list[str]) -> tuple[dict[str, Any], dict[str, Any]] | 
             failures.append(f"performance baseline: source.{key} missing or invalid")
     if baseline.get("corpus") != {
         "bytes": DEFAULT_BYTES,
-        "sampleCount": STATISTICAL_SAMPLE_COUNT,
+        "sampleCount": 5,  # Historical baseline predates the 20-run gate.
         "percentileMethod": "nearest-rank",
     }:
         failures.append("performance baseline: corpus mismatch")
@@ -335,9 +335,27 @@ def nearest_rank(values: list[int], percentile: int) -> int:
     return ordered[max(1, rank) - 1]
 
 
+def host_pressure() -> list[str]:
+    readings = []
+    for path in (
+        "/proc/pressure/cpu",
+        "/proc/pressure/memory",
+        "/proc/pressure/io",
+        "/proc/loadavg",
+    ):
+        try:
+            reading = Path(path).read_text(encoding="ascii").strip().replace("\n", " | ")
+        except OSError:
+            reading = "unavailable"
+        readings.append(f"{path}: {reading}")
+    return readings
+
+
 def build_statistical_receipt(
     directory: Path,
     failures: list[str],
+    *,
+    enforce_budgets: bool = True,
 ) -> dict[str, Any] | None:
     policy_bundle = load_policy(failures)
     if policy_bundle is None:
@@ -375,6 +393,7 @@ def build_statistical_receipt(
         return None
 
     baseline = receipts[0]
+    samples = {}
     observations: dict[str, Any] = {}
     for name, path, unit, direction in OBSERVATION_FIELDS:
         values = [read_path(receipt, path) for receipt in receipts]
@@ -386,6 +405,7 @@ def build_statistical_receipt(
                 f"{STATISTICAL_NAME}: source metric {'.'.join(path)} missing or invalid"
             )
             continue
+        samples[name] = values
         observations[name] = {
             "unit": unit,
             "direction": direction,
@@ -435,11 +455,26 @@ def build_statistical_receipt(
     budget_evaluations, percentile_budgets_passed = evaluate_percentile_policy(
         observations, policy
     )
+    if enforce_budgets and not percentile_budgets_passed:
+        failures.append(f"{STATISTICAL_NAME}: approved percentile budgets did not pass")
+        for name, evaluation in budget_evaluations.items():
+            for percentile, result in evaluation["percentiles"].items():
+                if not result["passed"]:
+                    failures.append(
+                        f"{name}.{percentile}: observed={result['actual']} "
+                        f"budget={result['limit']} ({evaluation['direction']}) "
+                        f"samples={samples[name]}"
+                    )
+        failures.extend(host_pressure())
     historical_comparison = compare_to_baseline(observations, historical_baseline)
     baseline_path = ROOT / policy["trend"]["baseline"]
     return {
         "schemaVersion": STATISTICAL_SCHEMA,
-        "status": "clean-checkout-approved-percentiles-passed",
+        "status": (
+            "clean-checkout-approved-percentiles-passed"
+            if percentile_budgets_passed
+            else "clean-checkout-approved-percentiles-failed"
+        ),
         "issue": "Fortemi/fortemi#1094",
         "profile": PROFILE,
         "sampleCount": STATISTICAL_SAMPLE_COUNT,
@@ -489,7 +524,8 @@ def build_statistical_receipt(
 
 def write_statistical_receipt(directory: Path) -> list[str]:
     failures: list[str] = []
-    receipt = build_statistical_receipt(directory, failures)
+    # Preserve the complete bundle even when validation will reject its budgets.
+    receipt = build_statistical_receipt(directory, failures, enforce_budgets=False)
     if receipt is not None and not failures:
         (directory / STATISTICAL_NAME).write_text(
             json.dumps(receipt, indent=2, sort_keys=True) + "\n",
@@ -512,12 +548,6 @@ def validate_statistical_receipt(directory: Path, failures: list[str]) -> None:
         failures.append(
             f"{STATISTICAL_NAME}: content does not match exact source-receipt recomputation"
         )
-    if (
-        expected is not None
-        and expected.get("claims", {}).get("approvedPercentileBudgetsPassed")
-        is not True
-    ):
-        failures.append(f"{STATISTICAL_NAME}: approved percentile budgets did not pass")
 
 
 def require_perf_receipt(

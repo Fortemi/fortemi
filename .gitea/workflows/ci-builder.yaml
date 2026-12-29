@@ -1382,7 +1382,7 @@ jobs:
           mkdir -p target/al-perf01-receipts
           scripts/ci/verify-asset-lifecycle-perf-receipt.sh \
             target/al-perf01-receipts/default.json
-          FORTEMI_AL_PERF_REPETITIONS=5 \
+          FORTEMI_AL_PERF_REPETITIONS=20 \
             FORTEMI_AL_PERF_EXPECT_CLEAN_CHECKOUT=1 \
             scripts/ci/verify-asset-lifecycle-perf-receipt.sh \
               target/al-perf01-receipts/repeatability.json
@@ -1421,6 +1421,7 @@ jobs:
           python3 scripts/ci/verify-al-perf01-receipt-bundle.py --write-manifest target/al-perf01-receipts
 
       - name: Upload AL-PERF01 asset lifecycle receipts
+        if: always()
         uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5  # v3
         with:
           name: al-perf01-asset-lifecycle-receipts
