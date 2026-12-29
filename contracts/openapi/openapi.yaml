@@ -1665,8 +1665,9 @@ paths:
         destination policy and cached), then the model profile registry, then an
         estimate from a provider-reported training maximum, then a heuristic default
         (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
-        `context_window_source` says how trustworthy it is. Metadata failure never
-        fails the request: the entry is listed from the lower tiers.
+        `context_window_source` identifies the tier. On refresh failure a cached
+        provider limit carries `context_window_stale: true` until the maximum
+        cache age, after which resolution falls back to lower tiers.
       operationId: list_chat_models
       responses:
         '200':
@@ -10506,6 +10507,7 @@ components:
       - kind
       - context_window
       - context_window_source
+      - context_window_stale
       - estimated_available_context
       - max_output_tokens
       - supports_thinking
@@ -10518,9 +10520,8 @@ components:
             Context window in tokens. Always greater than 0 for `kind: "chat"`;
             0 only for embedding models with no known window. Resolved in order:
             operator config, provider-reported runtime context, static registry,
-            provider-reported training maximum (an estimate), default. Only
-            `config` and `provider` are confirmed runtime values; see
-            `context_window_source`.
+            provider-reported training maximum (an estimate), default. Check
+            `context_window_source` and `context_window_stale` before budgeting.
           minimum: 0
         context_window_source:
           type: string
@@ -10532,6 +10533,9 @@ components:
             context may be smaller, set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact
             budgeting), `default` (heuristic fallback, see
             `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`) or `unknown`.
+        context_window_stale:
+          type: boolean
+          description: True when the selected provider limit or estimate is past its cache TTL.
         estimated_available_context:
           type: integer
           description: Estimated available context after system prompt overhead (tokens).

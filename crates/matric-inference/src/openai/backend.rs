@@ -101,6 +101,9 @@ impl Drop for OpenAIBackend {
 
 impl OpenAIBackend {
     /// Create a new OpenAI backend with the given configuration.
+    /// The operator-configured generation exception allows ordinary DNS.
+    /// Disabling proxies and redirects does not pin addresses. Use
+    /// `new_with_client` for destinations requiring policy approval.
     pub fn new(config: OpenAIConfig) -> Result<Self> {
         let mut client_builder = Client::builder()
             .timeout(Duration::from_secs(config.timeout_seconds))

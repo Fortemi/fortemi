@@ -360,10 +360,12 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
         observed_urls.update(URL.findall(dockerfile))
 
         reviewed = parse_date(item.get("reviewed_at"), f"{label}.reviewed_at", errors)
+        if reviewed is not None and reviewed > today:
+            errors.append(f"{label}.reviewed_at is in the future relative to {today}")
         cadence = item.get("update_cadence_days")
         if not isinstance(cadence, int) or cadence <= 0:
             errors.append(f"{label}.update_cadence_days must be a positive integer")
-        elif reviewed is not None and reviewed + dt.timedelta(days=cadence) < today:
+        elif reviewed is not None and (today - reviewed).days > cadence:
             errors.append(f"{label} review is stale")
         if not isinstance(item.get("rollback"), str) or not item["rollback"].strip():
             errors.append(f"{label}.rollback must be a non-empty string")

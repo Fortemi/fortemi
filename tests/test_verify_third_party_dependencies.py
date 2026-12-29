@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import shutil
@@ -18,12 +19,41 @@ SPEC = importlib.util.spec_from_file_location(
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-TODAY = dt.date(2026, 7, 19)
+# Historical inventory as of the November 28 review. These tests check
+# validity on that date only. Run the verifier CLI without a clock override
+# for live readiness (including expiry and review cadence).
+FIXTURE_DATE = dt.date(2026, 11, 28)
 
 
 class ThirdPartyDependencyTests(unittest.TestCase):
-    def test_current_repository_passes(self) -> None:
-        self.assertEqual(MODULE.verify(ROOT, today=TODAY), [])
+    def test_repository_passes_as_of_fixture_date(self) -> None:
+        self.assertEqual(MODULE.verify(ROOT, today=FIXTURE_DATE), [])
+
+    def test_review_date_boundary(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            entries = [manifest, manifest["images"][0], manifest["package_feeds"][0]]
+            for offset in (0, 1):
+                with self.subTest(days_after_evaluation=offset):
+                    for entry in entries:
+                        entry["reviewed_at"] = (FIXTURE_DATE + dt.timedelta(days=offset)).isoformat()
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    errors = MODULE.verify(root, today=FIXTURE_DATE)
+                    self.assertEqual(len(errors), offset * len(entries), errors)
+                    for error in errors:
+                        self.assertIn("reviewed_at is in the future", error)
+
+    def test_november_receipt_matches_retained_pinned_manifests(self) -> None:
+        directory = ROOT / "docs/evidence/container-dependency-review-20261128"
+        receipt = json.loads((directory / "receipt.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(receipt["results"]), 11)
+        for result in receipt["results"]:
+            with self.subTest(image=result["id"]):
+                raw = (directory / f"{result['id']}.manifest.json").read_bytes()
+                digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+                self.assertEqual(digest, result["manifestSha256"])
+                self.assertEqual(digest, result["reference"].split("@")[-1])
 
     def test_disabled_autoheal_is_absent_from_inventory_and_compose(self) -> None:
         manifest = json.loads((ROOT / MODULE.MANIFEST).read_text(encoding="utf-8"))
@@ -43,7 +73,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("digest is absent", "\n".join(errors))
             self.assertIn("willfarrell/autoheal:1.2.0", "\n".join(errors))
@@ -57,7 +87,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("mutable or unreviewed", "\n".join(errors))
             self.assertIn("attacker/example:latest", "\n".join(errors))
@@ -69,7 +99,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 dockerfile.parent.mkdir(parents=True, exist_ok=True)
                 dockerfile.write_text("FROM attacker/example:latest\n", encoding="utf-8")
 
-            self.assertEqual(MODULE.verify(root, today=TODAY), [])
+            self.assertEqual(MODULE.verify(root, today=FIXTURE_DATE), [])
 
     def test_platform_flag_does_not_hide_the_base_image(self) -> None:
         with self.fixture_root() as root:
@@ -79,7 +109,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = "\n".join(MODULE.verify(root, today=TODAY))
+            errors = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("attacker/example:latest", errors)
             self.assertNotIn("--platform", errors)
@@ -94,7 +124,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("digest is absent", "\n".join(errors))
 
@@ -108,7 +138,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("mutable or unreviewed", "\n".join(errors))
             self.assertIn("registry.invalid", "\n".join(errors))
@@ -120,7 +150,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest["images"][0]["digest"] = "sha256:" + "b" * 64
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("must end with its digest", "\n".join(errors))
 
@@ -132,7 +162,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest["images"][0]["immutable_reference"] = []
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
             output = "\n".join(errors)
 
             self.assertIn(".id must be a non-empty string", output)
@@ -147,7 +177,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("external package feed is unreviewed", "\n".join(errors))
 
@@ -156,10 +186,10 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest_path = root / MODULE.MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["images"][0]["reviewed_at"] = "2025-01-01"
-            manifest["package_feeds"][0]["exception_expires"] = "2026-07-18"
+            manifest["package_feeds"][0]["exception_expires"] = (FIXTURE_DATE - dt.timedelta(days=1)).isoformat()
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
             output = "\n".join(errors)
 
             self.assertIn("review is stale", output)
@@ -176,7 +206,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
 
             self.assertIn("digest is absent", "\n".join(errors))
             self.assertIn("ggerganov", "\n".join(errors))
@@ -188,7 +218,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
                 "sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54",
                 "sha256:" + "a" * 64,
             ))
-            errors = MODULE.verify(root, today=TODAY)
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
             self.assertIn("digest is absent", "\n".join(errors))
             self.assertIn("surfaces mismatch", "\n".join(errors))
 

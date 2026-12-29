@@ -410,6 +410,10 @@ impl ProviderRegistry {
     /// This creates a new backend instance for the resolved provider with
     /// the specified model. The backend lives on the caller's stack/heap
     /// for the duration of the operation — no shared mutable state.
+    ///
+    /// For operator-controlled destinations only. OpenAI, OpenRouter and
+    /// llama.cpp use ordinary DNS here. Request-provided destinations must
+    /// use `resolve_generation_inline_approved` with a policy-approved client.
     pub fn resolve_generation_boxed(
         &self,
         slug: &str,
