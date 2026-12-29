@@ -1,0 +1,64 @@
+{
+  "release": "v2026.11.3",
+  "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
+  "tree": "e81712abfd7eeb877febe98c860dc5c4b9ac759b",
+  "checkout": "clean detached HEAD before indexing",
+  "project_index": {
+    "tool": "aiwg 2026.11.11",
+    "extractor": "2026.11.16.1",
+    "rebuilt": "forced from absent",
+    "built_at": "2026-12-29T05:33:56.140Z",
+    "converged": true,
+    "pending_work": 0,
+    "verified_digest": "a7da2f15ff8787b9ad0e0e2201dc24450405b2dfea776ff85cfe2348bd8ade35",
+    "tracked_aiwg_files": 812,
+    "indexed": 754,
+    "indexed_tracked_checksum_matches": 754,
+    "requirements": 1,
+    "edges": 6,
+    "orphans": 744,
+    "outside_index": {"working": 51, "other": 7},
+    "rust_files_under_crates_outside_project_graph": 527
+  },
+  "observed": "2026-12-29",
+  "status_api": "https://git.integrolabs.net/api/v1/repos/Fortemi/fortemi/commits/151ac4abc9f9f377bf89c244418fab8b294e2884/status",
+  "workflow": ".gitea/workflows/ci-builder.yaml",
+  "jobs": {
+    "build": {
+      "name": "Build & Unit Test",
+      "command": "cargo test --workspace --exclude matric-jobs -- --test-threads=1",
+      "result": "success",
+      "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121127/jobs/260886"
+    },
+    "knowledge-shard-matrix": {
+      "name": "Knowledge Shard Conformance Matrix",
+      "command": "python3 -m unittest tests/test_verify_knowledge_shard_matrix.py",
+      "result": "success",
+      "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121127/jobs/260879"
+    },
+    "lint": {
+      "name": "Lint",
+      "command": "python3 scripts/ci/verify-third-party-dependencies.py",
+      "result": "success",
+      "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121127/jobs/260878"
+    },
+    "audit": {
+      "name": "Security Audit (deps)",
+      "command": "cargo audit",
+      "result": "success",
+      "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121127/jobs/260881"
+    },
+    "deny": {
+      "name": "Policy Check (cargo-deny)",
+      "command": "cargo deny check",
+      "result": "success",
+      "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121127/jobs/260882"
+    }
+  },
+  "suite_failure": {
+    "owner": "#1355",
+    "source": "https://git.integrolabs.net/Fortemi/fortemi/issues/1355",
+    "url": "https://git.integrolabs.net/Fortemi/fortemi/actions/runs/121661/jobs/261800",
+    "result": "failure"
+  }
+}
