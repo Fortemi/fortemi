@@ -2388,11 +2388,7 @@ pub async fn delete_inference_config(
         .resolve_default_generation_boxed()
         .map(std::sync::Arc::from)
         .ok();
-    {
-        let mut rt = state.inference_runtime.write().unwrap();
-        rt.generation_backend = new_backend;
-        rt.provider_registry = new_registry;
-    }
+    state.replace_generation_backend(new_backend, new_registry);
 
     // 3. Build effective config + emit reset event (#657).
     //

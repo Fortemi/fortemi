@@ -130,22 +130,28 @@ pub(in crate::handlers) fn install_update(
     mut registry: ProviderRegistry,
     ollama: Option<OllamaBackend>,
 ) {
-    let mut rt = state.inference_runtime.write().unwrap();
     // from_env always registers Ollama. Keep its capabilities, timeout and
     // default flag, but route explicit selections and discovery to the same
     // approved URL as the live backend.
     let provider = registry
         .get_provider_mut("ollama")
         .expect("environment registry includes Ollama");
-    if let Some(backend) = ollama {
-        provider.base_url = backend.base_url().to_owned();
-        if provider.is_default {
-            rt.generation_backend = Some(Arc::new(backend));
+    match ollama {
+        Some(backend) if provider.is_default => {
+            provider.base_url = backend.base_url().to_owned();
+            state.replace_generation_backend(Some(Arc::new(backend)), Arc::new(registry));
+            info!("Ollama backend hot-swapped from POST /api/v1/inference/config");
         }
-    } else if let Some(current) = rt.provider_registry.get_provider("ollama") {
-        // An unrelated POST also rebuilds the registry. Keep the live override.
-        provider.base_url.clone_from(&current.base_url);
+        update => {
+            let mut rt = state.inference_runtime.write().unwrap();
+            if let Some(backend) = update {
+                provider.base_url = backend.base_url().to_owned();
+            } else if let Some(current) = rt.provider_registry.get_provider("ollama") {
+                // An unrelated POST also rebuilds the registry. Keep the live override.
+                provider.base_url.clone_from(&current.base_url);
+            }
+            rt.provider_registry = Arc::new(registry);
+        }
     }
-    rt.provider_registry = Arc::new(registry);
     info!("Provider registry rebuilt from POST /api/v1/inference/config");
 }
