@@ -15,6 +15,11 @@ if [[ "$OUTPUT_INPUT" == /* ]]; then
 else
   OUTPUT_DIR="${PWD}/${OUTPUT_INPUT}"
 fi
+platform="$(uname -s)/$(uname -m)"
+if [[ "$platform" == Darwin/arm64 ]]; then
+  bash "$ORCHESTRATOR_ROOT/scripts/ci/check-suite-macos-prereqs.sh"
+fi
+
 WORK_ROOT="${SUITE_PLATFORM_WORK_ROOT:-${ORCHESTRATOR_ROOT}/../suite-platform-work}"
 mkdir -p "$WORK_ROOT"
 WORK_DIR="$(mktemp -d "${WORK_ROOT}/run.XXXXXX")"
@@ -235,16 +240,7 @@ provision_database() {
 }
 
 provision_native_macos_database() {
-  local formula port ready
-  command -v brew >/dev/null 2>&1 || {
-    echo "Homebrew is required to provision the native macOS database" >&2
-    exit 2
-  }
-  for formula in postgresql@18 postgis pgvector; do
-    if ! brew list --versions "$formula" >/dev/null 2>&1; then
-      brew install "$formula"
-    fi
-  done
+  local formula ready
 
   NATIVE_PG_BIN="$(brew --prefix postgresql@18)/bin"
   NATIVE_PG_DATA="${WORK_DIR}/postgres"
@@ -491,7 +487,7 @@ stop_authority_server() {
   unset FORTEMI_PLATFORM_SERVER_TOKEN
 }
 
-case "$(uname -s)/$(uname -m)" in
+case "$platform" in
   Linux/x86_64)
     PLATFORM_ID="linux-x86_64"
     PLATFORM_OS="linux"
