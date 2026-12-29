@@ -14,3 +14,4 @@
 ## [2026-12-29 06:02] update | roadmap: advanced #1314 — checkpointed external embedding imports and verified exact replay in disposable PostgreSQL and HTTP fixtures.
 ## [2026-12-29 06:40] update | roadmap: #1391 integrated #1390 locally. Both verifiers, 59 tests and Compose checks passed. Hosted CI pending.
 ## [2026-12-29 08:37] update | roadmap: advanced #1405 — Updated the OpenAPI checksum. Receipt passed locally and check-file rejected drift.
+## [2026-12-29 06:55] update | roadmap: advanced #1352 — upgraded Dalek, verified stored keys and ciphertext in both directions, and retired RUSTSEC-2026-0620. 243 tests and workspace audit and deny passed.

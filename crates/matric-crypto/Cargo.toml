@@ -24,7 +24,7 @@ clap = { version = "4", features = ["derive"] }
 aes-gcm = "0.10"
 argon2 = "0.5"
 rand = { workspace = true, features = ["getrandom"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 hkdf = "0.12"
 sha2 = "0.10"
 blake3 = "1"

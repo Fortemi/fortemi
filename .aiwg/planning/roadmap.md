@@ -1831,3 +1831,10 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   to their original provider, and Ollama accepts an omitted `:latest` tag
   while keeping other tags exact. All 84 provider and discovery tests and
   94 chat tests passed. Delivery remains local.
+
+- [x] 2026-12-29 — #1352 upgraded `matric-crypto` to `x25519-dalek` 3.0.0
+  and `curve25519-dalek` 5.1.1 locally. The workspace passed audit and deny
+  without the RUSTSEC-2026-0620 exception. All 201 crypto and 42 targeted
+  API tests passed, including a stored Dalek 2 fixture. Both CLI versions
+  decrypted each other's output. The separate auth consumer's deny check
+  still rejects yanked Serde 1.0.229 packages.
