@@ -41,7 +41,7 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-10-19 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
@@ -1747,3 +1747,9 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   semantic/hybrid baselines, HTTP/provider regeneration, and independent held-out
   relevance remain open. Local delivery only; original Git metadata is read-only,
   so branch commits are provided in a Git bundle for operator import.
+
+- [x] 2026-12-28 — #1371, #1372 and #1373 verified locally. Chat catalog
+  failures without a fallback return a 503 problem. Model names round-trip
+  to their original provider, and Ollama accepts an omitted `:latest` tag
+  while keeping other tags exact. All 84 provider and discovery tests and
+  94 chat tests passed. Delivery remains local.

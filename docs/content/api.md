@@ -3006,7 +3006,7 @@ curl -X POST http://localhost:3000/api/v1/audio/transcribe \
 
 ## Chat
 
-Synchronous LLM conversation endpoint. Bypasses the job queue and calls Ollama directly. GPU concurrency is gated by a semaphore (`CHAT_MAX_CONCURRENT`, default 1) — returns 503 when all inference threads are busy.
+Synchronous LLM conversation endpoint. Calls the selected generation provider directly. A semaphore (`CHAT_MAX_CONCURRENT`, default 1) limits concurrency. The endpoint returns 503 when all permits are busy.
 
 ### Send Chat Message
 
@@ -3032,7 +3032,7 @@ Authorization: Bearer <ACCESS_TOKEN>
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `input` | string | Yes | The user's message |
-| `model` | string | No | Model slug override: any configured provider's model, bare (default provider) or provider-qualified (`ollama:qwen3.5:9b`, `openai:gpt-4o`, `llamacpp:name`). Send a `model` returned by `GET /api/v1/chat/models` unchanged. An Ollama model must be installed and not embedding-only. Uses server default if omitted. |
+| `model` | string | No | Send a `model` returned by `GET /api/v1/chat/models` unchanged. A registered provider prefix followed by `:` or `/` selects that provider. Other names use the default provider. Omit the field to use the configured default model. |
 | `context` | object | No | Optional context for the conversation |
 | `context.note_id` | string | No | Note ID for context (future RAG integration) |
 | `context.collection_id` | string | No | Collection ID for context (future RAG integration) |
@@ -3078,7 +3078,7 @@ Each message in `conversation_history`:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `model` | string | Canonical model slug (bare for the default provider, provider-qualified otherwise); identical to the matching `GET /api/v1/chat/models` entry |
+| `model` | string | Canonical model slug for the matching catalog entry, qualified when needed to preserve the provider and model name |
 | `kind` | string | `chat` or `embedding` |
 | `context_window` | integer | Context window in tokens, resolved the same way as in the model list |
 | `context_window_source` | string | `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`; only `config` and `provider` are confirmed runtime values |
@@ -3179,12 +3179,13 @@ Returns the configured models capable of chat: installed Ollama models plus the 
 - `kind` is `chat` or `embedding`. Use it, not `context_window == 0`, to tell embedding models apart.
 - `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported runtime context (the provider's `/models` response), the static model registry, an estimate from a provider-reported training maximum, and finally a heuristic default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier: `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`. Only `config` and `provider` are confirmed runtime values; `provider_training_estimate` (for example llama.cpp `meta.n_ctx_train`, capped at the default window) and `default` are estimates, because a server may run with a smaller context than the model was trained for. Set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact budgeting.
 - Provider metadata is fetched best-effort through the outbound destination policy and cached; a failure never fails the request, the entry is listed from the lower tiers.
-- `model` is the slug to send back in chat requests: bare for the default provider, provider-qualified (`ollama:name`, `llamacpp:name`, `openai:name`) otherwise. The chat response `model_info.model` carries the same slug and the same resolved metadata for the same selection, and the request `model` accepts any configured provider's slug.
+- Send `model` back unchanged. Only unambiguous default-provider names are bare. For example, when llama.cpp is the default and Ollama is registered, `llamacpp:ollama:local` selects the llama.cpp model named `ollama:local`, while `ollama:local` selects Ollama’s `local` model.
+- Ollama models must be installed and support generation. When Ollama is the default, `local`, `local:latest`, `ollama/local` and `ollama/local:latest` all select `local:latest`. The colon-qualified forms `ollama:local` and `ollama:local:latest` work too. Other tags such as `local:8b` must match exactly.
 - Numeric fields with no known value (`max_output_tokens`, `speed_tok_s`) are `0`. `default_model` is the model the server uses when a chat request names none.
 
 **Errors:**
 
-- `503 Service Unavailable`: No chat model catalog available (Ollama discovery failed and no other generation provider is configured). A 200 does not imply any provider is reachable.
+- `503 Service Unavailable` means Ollama discovery failed and no other chat models are available. The `application/problem+json` response has type `https://fortemi.com/problems/service-unavailable`. A 200 response does not guarantee provider reachability.
 
 **Example:**
 

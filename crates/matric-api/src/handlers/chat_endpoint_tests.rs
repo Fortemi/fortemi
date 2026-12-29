@@ -1430,3 +1430,6 @@ async fn stream_done_frame_reports_the_canonical_slug_for_a_non_default_provider
     let done = stream_done_frame(&state, None).await;
     assert_eq!(done["model"], "proxy-model");
 }
+
+#[path = "chat_discovery_tests.rs"]
+mod discovery;

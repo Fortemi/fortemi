@@ -13,6 +13,8 @@
 //! The default provider (Ollama) is always available. External providers
 //! require feature flags (`openai`) and API key configuration.
 
+pub mod chat;
+
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
@@ -412,7 +414,14 @@ impl ProviderRegistry {
         &self,
         slug: &str,
     ) -> Result<Box<dyn matric_core::GenerationBackend>> {
-        let parsed = self.parse_slug(slug);
+        self.resolve_generation_parsed(&self.parse_slug(slug))
+    }
+
+    /// Resolve an already parsed selection without reinterpreting its model prefix.
+    pub fn resolve_generation_parsed(
+        &self,
+        parsed: &ParsedSlug,
+    ) -> Result<Box<dyn matric_core::GenerationBackend>> {
         let config = self
             .providers
             .get(&parsed.provider_id)
@@ -440,7 +449,7 @@ impl ProviderRegistry {
             "ollama" => {
                 let mut backend = crate::OllamaBackend::from_env();
                 backend.set_base_url(config.base_url.clone());
-                backend.set_gen_model(parsed.model);
+                backend.set_gen_model(parsed.model.clone());
                 Ok(Box::new(backend))
             }
             #[cfg(feature = "openai")]
@@ -448,7 +457,7 @@ impl ProviderRegistry {
                 let oai_config = crate::OpenAIConfig {
                     base_url: config.base_url.clone(),
                     api_key: config.api_key.clone(),
-                    gen_model: parsed.model,
+                    gen_model: parsed.model.clone(),
                     http_referer: config.http_referer.clone(),
                     x_title: config.x_title.clone(),
                     timeout_seconds: config.timeout.as_secs(),
@@ -1139,7 +1148,7 @@ mod tests {
         }
     }
 
-    fn test_registry() -> ProviderRegistry {
+    pub(super) fn test_registry() -> ProviderRegistry {
         let mut registry = ProviderRegistry::new("ollama".to_string());
 
         registry.register(ProviderConfig {
