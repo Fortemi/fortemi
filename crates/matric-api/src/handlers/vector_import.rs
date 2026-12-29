@@ -3,8 +3,7 @@
 use std::{fmt, path::PathBuf};
 
 use axum::{
-    body::Body,
-    extract::{Path, State},
+    extract::{Path, Request, State},
     http::{header, HeaderMap},
     response::IntoResponse,
     Extension, Json,
@@ -48,14 +47,54 @@ impl fmt::Debug for ImportEmbeddingRunRequest {
 )]
 pub async fn import_embedding_run(
     auth: Auth,
+    scope: Option<Extension<TenantRequestScope>>,
     State(state): State<AppState>,
     Extension(archive_ctx): Extension<ArchiveContext>,
     #[cfg(feature = "hosted-auth")] principal: Option<Extension<RequestPrincipal>>,
     Path(slug_or_id): Path<String>,
-    headers: HeaderMap,
-    body: Body,
+    request: Request,
 ) -> Result<impl IntoResponse, ApiError> {
-    let repository = matric_db::PgEmbeddingImportRepository::new(state.db.pool.clone());
+    let (parts, body) = request.into_parts();
+    let headers = parts.headers;
+    let tenant = match scope {
+        Some(Extension(scope)) => {
+            scope.release_preliminary().await?;
+            scope.tenant().tenant_id()
+        }
+        None if state.multi_tenant => {
+            return Err(ApiError::Forbidden(
+                "Verified import tenant required".into(),
+            ))
+        }
+        None => Uuid::nil(),
+    };
+    let caller = match &auth.principal {
+        AuthPrincipal::Anonymous if state.multi_tenant => {
+            return Err(ApiError::Forbidden(
+                "Verified import caller required".into(),
+            ));
+        }
+        AuthPrincipal::ApiKey { key_id, scope } => serde_json::json!(["key", key_id, scope]),
+        AuthPrincipal::OAuthClient {
+            client_id,
+            user_id,
+            scope,
+        } => serde_json::json!(["oauth", client_id, user_id, scope]),
+        AuthPrincipal::Anonymous => serde_json::json!(["personal"]),
+    };
+    #[cfg(feature = "hosted-auth")]
+    let caller = if let Some(Extension(p)) = &principal {
+        if p.tenant_id.is_some_and(|id| id != tenant) {
+            return Err(ApiError::Forbidden(
+                "Import principal tenant mismatch".into(),
+            ));
+        }
+        serde_json::json!([caller, p.iss, p.sub, p.azp, p.pat_id, p.scopes])
+    } else {
+        caller
+    };
+    let repository = matric_db::PgEmbeddingImportRepository::new(state.db.pool.clone())
+        .for_request(tenant, caller.to_string().as_bytes(), state.max_upload_size);
     #[cfg(feature = "hosted-auth")]
     let (initiated_by_user_id, initiated_by_kind) = principal
         .as_ref()
@@ -78,11 +117,15 @@ pub async fn import_embedding_run(
             .map_err(import_run_api_error)?
     } else if is_json_request(&headers) {
         require_admin_scope(&auth.principal)?;
-        let body = axum::body::to_bytes(body, state.max_upload_size)
-            .await
-            .map_err(|error| {
-                ApiError::BadRequest(format!("invalid import request body: {error}"))
-            })?;
+        // Only the path descriptor belongs in memory. The folder contents
+        // use the same aggregate staging budget as streamed uploads.
+        let body = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            axum::body::to_bytes(body, state.max_upload_size.min(64 * 1024)),
+        )
+        .await
+        .map_err(|_| matric_core::Error::DeadlineExceeded)?
+        .map_err(|error| ApiError::BadRequest(format!("invalid import request body: {error}")))?;
         let request: ImportEmbeddingRunRequest =
             serde_json::from_slice(&body).map_err(|error| {
                 ApiError::BadRequest(format!("invalid import request JSON: {error}"))
@@ -199,8 +242,19 @@ pub async fn get_embedding_run(
 
 fn import_run_api_error(error: matric_core::Error) -> ApiError {
     match &error {
+        matric_core::Error::Internal(message)
+            if message == matric_db::vector_import::IMPORT_ACK_UNKNOWN =>
+        {
+            ApiError::ServiceUnavailable(message.clone())
+        }
         matric_core::Error::InvalidInput(message)
-            if message == matric_db::vector_import::IMPORT_RUN_IN_PROGRESS
+            if message == matric_db::vector_import::IMPORT_BUSY =>
+        {
+            ApiError::ServiceUnavailable(message.clone())
+        }
+        matric_core::Error::InvalidInput(message)
+            if message == matric_db::vector_import::IMPORT_INPUT_CONFLICT
+                || message == matric_db::vector_import::IMPORT_RUN_IN_PROGRESS
                 || message == matric_db::vector_import::IMPORT_RUN_RETRY_UNSUPPORTED =>
         {
             ApiError::Conflict(message.clone())
@@ -356,6 +410,7 @@ mod tests {
     #[test]
     fn import_run_in_progress_and_failed_retry_are_conflicts() {
         for message in [
+            matric_db::vector_import::IMPORT_INPUT_CONFLICT,
             matric_db::vector_import::IMPORT_RUN_IN_PROGRESS,
             matric_db::vector_import::IMPORT_RUN_RETRY_UNSUPPORTED,
         ] {
@@ -372,3 +427,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod recovery_tests;

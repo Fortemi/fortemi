@@ -327,6 +327,11 @@
       "owner_issue": 888
     },
     {
+      "contains": "localhost/fortemi-builder:${BUILDER_TAG}",
+      "class": "local-build",
+      "owner_issue": 1355
+    },
+    {
       "contains": "matric-testdb:local",
       "class": "local-build",
       "owner_issue": 990

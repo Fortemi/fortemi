@@ -38,6 +38,172 @@ async fn credential_call(
 }
 
 #[sqlx::test(migrations = false)]
+async fn external_oidc_shard_graph_rejects_foreign_notes_before_writes(admin: sqlx::PgPool) {
+    use base64::Engine;
+    use serde_json::json;
+
+    // The fixture edge and link share endpoints. Both are declared in notes.jsonl,
+    // but graph-only imports must use the destination's actual owners.
+    async fn seed_endpoints(admin: &sqlx::PgPool, from: Uuid, to: Uuid) {
+        sqlx::query(
+            "INSERT INTO note (id, tenant_id, format, source, created_at_utc, updated_at_utc)
+            VALUES ('018f2d2d-bc00-7cc8-8ad2-f147d6a2e77a', $1, 'markdown', 'shard', now(), now()),
+                   ('018f2d2d-bc00-7cc8-8ad2-f147d6a2e778', $2, 'markdown', 'shard', now(), now())",
+        )
+        .bind(from)
+        .bind(to)
+        .execute(admin)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO embedding (tenant_id, note_id, chunk_index, text, vector, model)
+             SELECT tenant_id, id, 0, 'retained', array_fill(0.25::real, ARRAY[768])::vector,
+                'fixture' FROM note WHERE source = 'shard'",
+        )
+        .execute(admin)
+        .await
+        .unwrap();
+    }
+
+    async fn snapshot(admin: &sqlx::PgPool) -> serde_json::Value {
+        let mut rows = serde_json::Map::new();
+        for table in [
+            "graph_source",
+            "graph_edge_artifact",
+            "link",
+            "note",
+            "embedding",
+            "embedding_set_member",
+            "job_queue",
+        ] {
+            let data = sqlx::query_scalar(&format!(
+                "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]')
+                 FROM public.{table} t"
+            ))
+            .fetch_one(admin)
+            .await
+            .unwrap();
+            rows.insert(table.into(), data);
+        }
+        serde_json::Value::Object(rows)
+    }
+
+    sqlx::query("CREATE EXTENSION IF NOT EXISTS postgis")
+        .execute(&admin)
+        .await
+        .unwrap();
+    Database::new(admin.clone()).migrate().await.unwrap();
+    let owner = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let (app, runtime) = production_router(&admin, owner).await;
+    external_oidc::ensure_default_tenant(&admin, other)
+        .await
+        .unwrap();
+
+    const PATH: &str = "/api/v1/backup/knowledge-shard/import";
+    const GRAPH: &str = "graph_sources,graph_edges,links";
+    let shard = base64::engine::general_purpose::STANDARD.encode(include_bytes!(
+        "../../../tests/fixtures/shards/external/react-2026.7.13/react-full-v1.shard"
+    ));
+    let request = |include: &str, dry_run: bool| {
+        json!({
+            "shard_base64": shard, "include": include, "dry_run": dry_run,
+            "on_conflict": "replace", "skip_embedding_regen": true,
+            "verify_signature": "trusted-local-only"
+        })
+    };
+
+    sqlx::query(
+        "INSERT INTO graph_source (id, tenant_id, name, kind, input_hash, freshness_json)
+        VALUES ('graph-source-portable', $1, 'Retained source', 'manual', 'prior', '{}')",
+    )
+    .bind(owner)
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    // Catch even rolled-back writes. Ignore nested FK cascades during fixture cleanup.
+    sqlx::raw_sql(
+        "CREATE FUNCTION reject_graph_write() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF pg_trigger_depth() = 1 THEN RAISE EXCEPTION 'unexpected graph write'; END IF;
+            RETURN NULL;
+        END $$;
+        CREATE TRIGGER reject_write BEFORE INSERT OR UPDATE OR DELETE ON graph_source
+            FOR EACH STATEMENT EXECUTE FUNCTION reject_graph_write();
+        CREATE TRIGGER reject_write BEFORE INSERT OR UPDATE OR DELETE ON graph_edge_artifact
+            FOR EACH STATEMENT EXECUTE FUNCTION reject_graph_write();
+        CREATE TRIGGER reject_write BEFORE INSERT OR UPDATE OR DELETE ON link
+            FOR EACH STATEMENT EXECUTE FUNCTION reject_graph_write();",
+    )
+    .execute(&admin)
+    .await
+    .unwrap();
+
+    for (from, to) in [(owner, other), (other, owner)] {
+        seed_endpoints(&admin, from, to).await;
+        let before = snapshot(&admin).await;
+        for include in ["graph_sources,graph_edges", "links", GRAPH] {
+            for dry_run in [true, false] {
+                let (status, body) =
+                    call(&app, Method::POST, PATH, request(include, dry_run), None).await;
+                assert_eq!(
+                    status,
+                    StatusCode::BAD_REQUEST,
+                    "{include} dry_run={dry_run}: {body}"
+                );
+                assert_eq!(
+                    body["detail"],
+                    "Knowledge shard references an unavailable destination note."
+                );
+                assert_eq!(snapshot(&admin).await, before);
+            }
+        }
+        sqlx::query("DELETE FROM note WHERE source = 'shard'")
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+
+    seed_endpoints(&admin, owner, owner).await;
+    let before = snapshot(&admin).await;
+    let foreign = external_oidc_test_issuer::issuer().token(json!({"fortemi:tenant_id":other}));
+    let (status, body) = credential_call(
+        &app,
+        &foreign,
+        Method::POST,
+        PATH,
+        request(GRAPH, false),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(snapshot(&admin).await, before);
+    sqlx::query("DROP FUNCTION reject_graph_write() CASCADE")
+        .execute(&admin)
+        .await
+        .unwrap();
+
+    let mut expected = before;
+    for (pass, dry_run) in [true, false, false].into_iter().enumerate() {
+        let (status, body) = call(&app, Method::POST, PATH, request(GRAPH, dry_run), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for component in ["graph_sources", "graph_edges", "links"] {
+            assert_eq!(body["imported"][component], 1, "{body}");
+        }
+        let after = snapshot(&admin).await;
+        if pass == 1 {
+            for table in ["graph_source", "graph_edge_artifact", "link"] {
+                assert_eq!(after[table].as_array().unwrap().len(), 1);
+                expected[table] = after[table].clone();
+            }
+        }
+        assert_eq!(after, expected);
+    }
+    runtime.close().await;
+}
+
+#[sqlx::test(migrations = false)]
 async fn external_oidc_legacy_archive_management_uses_configured_owner_and_preserves_gates(
     admin: sqlx::PgPool,
 ) {

@@ -439,7 +439,7 @@ cargo test -p matric-crypto --test pke_integration_test test_multi_recipient
 - `tempfile = "3"` for temporary directories
 
 ### Crypto Libraries (tested via PKE)
-- `x25519-dalek = "2"` - Curve25519 ECDH
+- `x25519-dalek = "3.0.0"` - Curve25519 ECDH
 - `aes-gcm = "0.10"` - AES-256-GCM encryption
 - `blake3 = "1"` - BLAKE3 hashing
 - `bs58 = "0.5"` - Base58 encoding

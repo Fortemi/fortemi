@@ -10,5 +10,11 @@
 ## [2026-12-29 04:52] update | roadmap: advanced #1365 — retired the Docker APT exception with four authenticated package locks. Local amd64 build, installed versions, TSV and Buildx policy passed. Native arm64 and hosted CI remain pending.
 ## [2026-12-29 05:06] update | roadmap: #1383 reviewed 11 images and 2 locks, retired the PGDG archive feed and verified amd64 PostGIS startup.
 ## [2026-12-29 05:14] update | roadmap: advanced #1364 — Keycloak 26.8.2 passed 21 cases. Both verifiers passed with #1365 and #1383.
+## [2026-12-29 05:25] update | roadmap: advanced #1351 — AL-PERF01 now captures 20 samples and reports percentile failures with host pressure. All 24 verifier tests passed.
+## [2026-12-29 06:02] update | roadmap: advanced #1314 — checkpointed external embedding imports and verified exact replay in disposable PostgreSQL and HTTP fixtures.
 ## [2026-12-29 06:40] update | roadmap: #1391 integrated #1390 locally. Both verifiers, 59 tests and Compose checks passed. Hosted CI pending.
 ## [2026-12-29 08:37] update | roadmap: advanced #1405 — Updated the OpenAPI checksum. Receipt passed locally and check-file rejected drift.
+## [2026-12-29 06:55] update | roadmap: advanced #1352 — upgraded Dalek, verified stored keys and ciphertext in both directions, and retired RUSTSEC-2026-0620. 243 tests and workspace audit and deny passed.
+## [2026-12-29 06:56] update | roadmap: advanced #1358 — synthetic PostgreSQL custody rehearsal, 14 tests passed, eight events verified offline. Independent custody and deployed controls remain open.
+## [2026-12-29 08:13] update | roadmap: advanced #1356 — synthetic evidence manifest, verifier and runbook. Seven offline tests passed. Authorized readback pending.
+## [2026-12-29 08:16] update | roadmap: advanced #1355 — suite isolation passed locally. Three live cells and audit pending. v2026.11.3 remains NO-GO.

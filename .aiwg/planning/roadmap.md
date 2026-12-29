@@ -45,6 +45,10 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
+## Synthetic assurance
+
+- [~] #1356 — [Offline evidence rehearsal](../../docs/ops/synthetic-assurance.md) and reconciliation matrix added. Independent controls and authorized live deployment readback remain open.
+
 ## CI recovery for dependency reviews (#1367)
 
 - [x] Reconcile both checks for December 28 and 29, 2026, for #1364 and #1365.
@@ -464,6 +468,7 @@ Detailed evidence and cleanup recommendations: `.aiwg/planning/issue-roadmap-aud
 
 **Gating:** none — start here. Most other phases consume these.
 
+- [~] **#1314** External embedding imports now validate complete uploads, fence writers by PostgreSQL session and attempt, and checkpoint each page with its effects. [Recovery instructions](../../docs/operations/embedding-import-recovery.md) cover exact resubmission and legacy reconciliation. Local verification only. Delivery and release qualification remain open.
 - [~] **#1081** full-fidelity suite portability and schema-parity claim gate. The exact `2.0.0/full-v1` authority-to-React/core-to-HotM matrix passes on Linux x86_64, Linux arm64, and macOS arm64, but unqualified portability/parity/complete-backup claims remain `NO-GO` pending the independent final audit. Windows is explicitly deferred in #1096.
 - [~] **#1090 → #1091** cross-repository source identity then typed retrieval. `fortemi-react v2026.8.0` ships the #404 source-upsert and #405 typed-retrieval consumers at `4c335a86804dcf5f306218459ccccd8137ceafda`; remaining work is the Fortemi authority implementation/revision plus shared server/PGlite/RecordStore/provider fixtures, hashes, and receipts. #1091 remains sequenced after #1090.
 - [~] **#1092** previewable graph purge and content-free deletion receipts. `fortemi-react v2026.8.0` ships the #406 PGlite/RecordStore consumer; remaining work is the authority-owned #1092/#900/#719 contract, server/shared conformance, crash/resume, and restore-time re-erasure evidence. Preserve ADR-102 validation and claim boundaries.
@@ -993,6 +998,7 @@ Single-user desktop product; no multi-tenancy or advanced OAuth.
 - [ ] **Advanced OAuth** (decided 2026-06-23): #1003 capabilities/profile source-of-truth → #943 (P0) consent/redirect → #972/#944 CIMD-first + gated DCR → #941 PKCE/S256 + client-auth → #917 resource/audience (API+MCP) → #924 scope cleanup → #1005 same-client introspection/revocation.
 - [ ] **KMS** #897 (P0) AWS launch contract + #910; #911 moved to Enterprise KMS #1; OpenBao is an active on-prem launch dependency, GCP is follow-on. **PKE** #947/#948.
 - [ ] **Privacy/DSAR** #900 / #969 / #892 / #961 (retention); **inbound connectors** #988 / #920 / #968; **realtime/Twilio** #952 / #981 / #986 / #951 / #953.
+- [~] **#1358 Synthetic DFIR custody rehearsal** — [Local evidence record](../../docs/ops/dfir-custody-rehearsal.md) covers scoped PostgreSQL export and offline replay. Independent custody and deployment-specific controls remain open.
 
 ## Phase 3 — Universal Model Gateway / Bridge  (milestones #60 foundation, #61 expansion)
 
@@ -1088,8 +1094,13 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1356 added synthetic manifest replay and a fail-closed readiness gate. Seven offline tests passed.
 
 - 2026-12-29 — #1405 refreshed the stale OpenAPI checksum. The local API export matched the published YAML byte for byte and passed receipt verification. Hosted CI remains pending.
+- 2026-12-29 — #1351 raises AL-PERF01 to 20 samples, logs percentile breaches and host pressure, and retains receipts on failure. All 24 verifier tests passed locally. Hosted validation remains open.
+- 2026-12-29 — #1314 passed disposable PostgreSQL and HTTP tests for truncated uploads, client reset, worker deadline, process restart, stale ownership, lost commit replies and failed settlement. Legacy #1313 decoding remains strict.
+
+- [~] 2026-12-29 — #1355 added read-only suite preflights, run-owned Mutsu fixtures and exact-source aggregate checks on the feature branch. The three live 2.0.0/full-v1 cells and independent audit remain pending. v2026.11.3 remains NO-GO.
 
 - 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
 
@@ -1828,3 +1839,14 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   to their original provider, and Ollama accepts an omitted `:latest` tag
   while keeping other tags exact. All 84 provider and discovery tests and
   94 chat tests passed. Delivery remains local.
+
+- [x] 2026-12-29 — #1352 upgraded `matric-crypto` to `x25519-dalek` 3.0.0
+  and `curve25519-dalek` 5.1.1 locally. The workspace passed audit and deny
+  without the RUSTSEC-2026-0620 exception. All 201 crypto and 42 targeted
+  API tests passed, including a stored Dalek 2 fixture. Both CLI versions
+  decrypted each other's output. The separate auth consumer's deny check
+  still rejects yanked Serde 1.0.229 packages.
+- 2026-12-29 — #1358 passed 14 local tests and replayed eight synthetic
+  events from an extracted archive. Tenant denial, grant revocation, write
+  recovery and unchanged audit rows verified. No production acquisition or
+  external retention claim.

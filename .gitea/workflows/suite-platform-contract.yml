@@ -55,15 +55,13 @@ jobs:
           bash tests/test_mutsu_build_lock.sh
           bash scripts/ci/verify-mutsu-build-serialization.sh
 
-      - name: Test committed test database fixture staging
-        run: python3 -B -m unittest discover -s scripts/ci -p test_suite_testdb_fixture.py
-
-      - name: Test macOS prerequisite ordering
-        run: python3 -B -m unittest discover -s scripts/ci -p test_suite_macos_prereqs.py
+      - name: Test suite isolation and receipt gates
+        run: python3 -B -m unittest discover -s scripts/ci -p 'test_suite_*.py'
 
       - name: Execute complete headless platform contract
         run: |
           set -euo pipefail
+          export SUITE_PLATFORM_WORK_ROOT="$PWD"
           scripts/ci/run-suite-platform-contract.sh \
             "$PWD/suite-platform-output/linux-x86_64"
 
@@ -96,24 +94,27 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${MUTSU_SSH_KEY_FILE:?MUTSU_SSH_KEY_FILE is required}"
-          install -d -m 700 "$HOME/.ssh"
-          tr -d '\r' <"$MUTSU_SSH_KEY_FILE" >"$HOME/.ssh/mutsu_key"
-          chmod 600 "$HOME/.ssh/mutsu_key"
-          ssh-keygen -y -f "$HOME/.ssh/mutsu_key" >/dev/null
+          umask 077
+          SUITE_SSH="$(mktemp -d)"
+          echo "SUITE_SSH=$SUITE_SSH" >> "$GITHUB_ENV"
+          tr -d '\r' <"$MUTSU_SSH_KEY_FILE" >"$SUITE_SSH/mutsu_key"
+          chmod 600 "$SUITE_SSH/mutsu_key"
+          ssh-keygen -y -f "$SUITE_SSH/mutsu_key" >/dev/null
 
-          host_key="$(mktemp)"
+          host_key="$SUITE_SSH/host"
           ssh-keyscan -t ed25519 10.0.42.41 >"$host_key" 2>/dev/null
           fingerprint="$(ssh-keygen -lf "$host_key" | awk '{print $2}')"
           test "$fingerprint" = "SHA256:5g0PgPko1v4soAco1TrwF7uLOMoctLuNKTwGt29PTFk"
-          cat "$host_key" >"$HOME/.ssh/known_hosts"
+          cat "$host_key" >"$SUITE_SSH/known_hosts"
           rm -f "$host_key"
-          chmod 600 "$HOME/.ssh/known_hosts"
+          chmod 600 "$SUITE_SSH/known_hosts"
 
-          cat >"$HOME/.ssh/config" <<'SSH_CONFIG'
+          cat >"$SUITE_SSH/config" <<SSH_CONFIG
           Host mutsu-suite
             HostName 10.0.42.41
             User manitcor
-            IdentityFile ~/.ssh/mutsu_key
+            IdentityFile "$SUITE_SSH/mutsu_key"
+            UserKnownHostsFile "$SUITE_SSH/known_hosts"
             IdentitiesOnly yes
             StrictHostKeyChecking yes
             BatchMode yes
@@ -123,26 +124,22 @@ jobs:
             ServerAliveInterval 30
             ServerAliveCountMax 20
           SSH_CONFIG
-          chmod 600 "$HOME/.ssh/config"
+          chmod 600 "$SUITE_SSH/config"
 
       - name: Execute complete headless contract in native Linux arm64
         shell: bash
         run: |
           set -euo pipefail
-          build_dir="/Volumes/build/fortemi/builds/suite-linux-arm64-${GITHUB_RUN_ID}"
-          source_root="/Volumes/build/fortemi/builds/suite-linux-arm64-sources-${GITHUB_RUN_ID}"
-          output_root="/Volumes/build/tmp/suite-linux-arm64-out-${GITHUB_RUN_ID}"
-          output_tar="/Volumes/build/tmp/suite-linux-arm64-${GITHUB_RUN_ID}.tar.gz"
+          source scripts/ci/suite-mutsu-scratch.sh
           repo_url="https://git.integrolabs.net/${GITHUB_REPOSITORY}.git"
-          lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-linux-${GITHUB_RUN_ID}.sh"
-          scp scripts/ci/mutsu-build-lock.sh "mutsu-suite:${lock_helper}"
+          scp -F "$SUITE_SSH/config" scripts/ci/mutsu-build-lock.sh "mutsu-suite:${lock_helper}"
 
           remote_status=0
-          ssh mutsu-suite bash "$lock_helper" \
+          ssh -F "$SUITE_SSH/config" mutsu-suite bash "$lock_helper" \
             --label "Fortemi-suite-Linux-arm64-${GITHUB_RUN_ID}" \
             --timeout 3600 \
             -- bash -s -- \
-            "$build_dir" "$source_root" "$output_root" "$output_tar" \
+            "$build_dir" "$remote_root/sources" "$remote_root/out" "$output_tar" \
             "$repo_url" "$CHAIN_SOURCE_SHA" "$GITHUB_RUN_ID" \
             <<'REMOTE_SCRIPT' || remote_status=$?
           set -euo pipefail
@@ -153,55 +150,53 @@ jobs:
           repo_url="$5"
           revision="$6"
           run_id="$7"
-          container="fortemi-suite-linux-arm64-${run_id}"
-          image="fortemi-suite-builder-linux-arm64:${revision}"
-          db_container="fortemi-suite-db-linux-arm64-${run_id}"
-          db_image="fortemi-suite-testdb-linux-arm64:${revision}"
-          network="fortemi-suite-linux-arm64-${run_id}"
-          docker_config="/Volumes/build/tmp/suite-linux-arm64-docker-${run_id}"
-          legacy_colima_profile="fortemi-linux-arm64"
-          legacy_colima_home="${HOME}/.colima"
-          colima_profile="fortemi-suite-linux-arm64"
-          colima_home="/Volumes/build/fortemi/colima"
-          colima_cache_home="/Volumes/build/fortemi/colima-cache"
-          colima_tmp="/Volumes/build/tmp/colima-${run_id}"
-          colima_socket="${colima_home}/${colima_profile}/docker.sock"
-
+          root="${build_dir%/*}"
+          scope="$(printf '%s' "${root##*/}" | tr '[:upper:]' '[:lower:]')"
+          container="builder-$scope"
+          image="fortemi-suite:$scope"
+          db_container="db-$scope"
+          db_image="fortemi-suite-testdb:$scope"
+          network="net-$scope"
+          colima_profile="suite-${scope#s.}"
           export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-          export COLIMA_HOME="$colima_home"
-          export COLIMA_CACHE_HOME="$colima_cache_home"
-          export TMPDIR="$colima_tmp"
-          export DOCKER_CONFIG="$docker_config"
-          export DOCKER_HOST="unix://${colima_socket}"
-          mkdir -p \
-            "$COLIMA_HOME" "$COLIMA_CACHE_HOME" "$TMPDIR" \
-            "$DOCKER_CONFIG" "$(dirname "$build_dir")"
-          printf '{"auths":{}}\n' >"$DOCKER_CONFIG/config.json"
+          for tool in colima docker git python3 curl shasum; do
+            command -v "$tool" >/dev/null || {
+              echo "Pre-provision Mutsu with $tool before retrying" >&2
+              exit 2
+            }
+          done
+          unset DOCKER_CONTEXT DOCKER_TLS_VERIFY DOCKER_CERT_PATH
+          mkdir "$root/c"
+          export LIMA_HOME="$root/lima"
+          export COLIMA_HOME="$root/c" COLIMA_CACHE_HOME="$root/cache"
+          export TMPDIR="$root/tmp" DOCKER_CONFIG="$root/docker"
+          export DOCKER_HOST="unix://$COLIMA_HOME/$colima_profile/docker.sock"
+          # shellcheck disable=SC2329 # Called by the EXIT trap.
           cleanup() {
-            docker rm -f "$container" >/dev/null 2>&1 || true
-            docker rm -f "$db_container" >/dev/null 2>&1 || true
-            docker image rm -f "$db_image" >/dev/null 2>&1 || true
-            docker network rm "$network" >/dev/null 2>&1 || true
-            colima delete "$colima_profile" --force >/dev/null 2>&1 || true
-            rm -rf \
-              "$build_dir" "$source_root" "$output_root" \
-              "$DOCKER_CONFIG" "$TMPDIR"
+            trap - EXIT INT TERM HUP
+            # The entire Docker daemon is private. Deleting this VM also
+            # reclaims its containers, images, volumes and network.
+            if [[ -d "$COLIMA_HOME/$colima_profile" ]]; then
+              colima delete "$colima_profile" --force || {
+                echo "Failed to delete owned profile at $COLIMA_HOME" >&2
+                exit 1
+              }
+            fi
+            rm -rf "$build_dir" "$source_root" "$output_root" \
+              "$COLIMA_HOME" "$COLIMA_CACHE_HOME" "$LIMA_HOME" "$TMPDIR" "$DOCKER_CONFIG"
           }
-          trap cleanup EXIT INT TERM
-
-          command -v colima >/dev/null
-          COLIMA_HOME="$legacy_colima_home" \
-            colima delete "$legacy_colima_profile" --force >/dev/null 2>&1 || true
-          colima delete "$colima_profile" --force >/dev/null 2>&1 || true
-          colima start "$colima_profile" \
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir "$COLIMA_CACHE_HOME" "$LIMA_HOME" "$TMPDIR" "$DOCKER_CONFIG"
+          colima start "$colima_profile" --activate=false \
             --arch aarch64 --cpu 6 --memory 12 --disk 100
           case "$(docker info --format '{{.Architecture}}')" in
             aarch64 | arm64) ;;
             *) echo "Colima Docker daemon is not native Linux arm64" >&2; exit 1 ;;
           esac
 
-          rm -rf "$build_dir" "$source_root" "$output_root"
-          rm -f "$output_tar"
           git init -q "$build_dir"
           git -C "$build_dir" remote add origin "$repo_url"
           git -c credential.helper= -c credential.interactive=never \
@@ -308,7 +303,10 @@ jobs:
 
           docker build --platform linux/arm64 \
             -f "$build_dir/build/Dockerfile.builder" \
-            -t "$image" "$build_dir"
+            -t "localhost/fortemi-builder:$scope" "$build_dir"
+          docker build --platform linux/arm64 \
+            --build-arg "BUILDER_TAG=$scope" \
+            -f "$build_dir/build/Dockerfile.suite" -t "$image" "$build_dir"
 
           db_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
           docker build --platform linux/arm64 \
@@ -410,25 +408,23 @@ jobs:
           exit "$run_status"
           REMOTE_SCRIPT
 
-          mkdir -p suite-platform-output
-          if ssh mutsu-suite test -f "$output_tar"; then
-            scp "mutsu-suite:${output_tar}" \
+          mkdir suite-platform-output
+          if ssh -F "$SUITE_SSH/config" mutsu-suite test -f "$output_tar"; then
+            scp -F "$SUITE_SSH/config" "mutsu-suite:${output_tar}" \
               suite-platform-output/linux-arm64.tar.gz
             tar -C suite-platform-output \
               -xzf suite-platform-output/linux-arm64.tar.gz
             rm suite-platform-output/linux-arm64.tar.gz
-            ssh mutsu-suite rm -f "$output_tar"
           fi
           exit "$remote_status"
 
       - name: Cleanup mutsu credential
         if: always()
         run: |
-          lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-linux-${GITHUB_RUN_ID}.sh"
-          if [[ -f "$HOME/.ssh/config" ]]; then
-            ssh mutsu-suite rm -f "$lock_helper" || true
+          if [[ -n "${SUITE_SSH:-}" ]]; then
+            rm -f "$SUITE_SSH"/{mutsu_key,config,known_hosts,host}
+            rmdir "$SUITE_SSH" || true
           fi
-          rm -f "$HOME/.ssh/mutsu_key" "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
           ci/vault-fetch.sh --cleanup
 
       - name: Upload Linux arm64 receipt bundle
@@ -460,24 +456,27 @@ jobs:
         run: |
           set -euo pipefail
           test -s "${MUTSU_SSH_KEY_FILE:?MUTSU_SSH_KEY_FILE is required}"
-          install -d -m 700 "$HOME/.ssh"
-          tr -d '\r' <"$MUTSU_SSH_KEY_FILE" >"$HOME/.ssh/mutsu_key"
-          chmod 600 "$HOME/.ssh/mutsu_key"
-          ssh-keygen -y -f "$HOME/.ssh/mutsu_key" >/dev/null
+          umask 077
+          SUITE_SSH="$(mktemp -d)"
+          echo "SUITE_SSH=$SUITE_SSH" >> "$GITHUB_ENV"
+          tr -d '\r' <"$MUTSU_SSH_KEY_FILE" >"$SUITE_SSH/mutsu_key"
+          chmod 600 "$SUITE_SSH/mutsu_key"
+          ssh-keygen -y -f "$SUITE_SSH/mutsu_key" >/dev/null
 
-          host_key="$(mktemp)"
+          host_key="$SUITE_SSH/host"
           ssh-keyscan -t ed25519 10.0.42.41 >"$host_key" 2>/dev/null
           fingerprint="$(ssh-keygen -lf "$host_key" | awk '{print $2}')"
           test "$fingerprint" = "SHA256:5g0PgPko1v4soAco1TrwF7uLOMoctLuNKTwGt29PTFk"
-          cat "$host_key" >"$HOME/.ssh/known_hosts"
+          cat "$host_key" >"$SUITE_SSH/known_hosts"
           rm -f "$host_key"
-          chmod 600 "$HOME/.ssh/known_hosts"
+          chmod 600 "$SUITE_SSH/known_hosts"
 
-          cat >"$HOME/.ssh/config" <<'SSH_CONFIG'
+          cat >"$SUITE_SSH/config" <<SSH_CONFIG
           Host mutsu-suite
             HostName 10.0.42.41
             User manitcor
-            IdentityFile ~/.ssh/mutsu_key
+            IdentityFile "$SUITE_SSH/mutsu_key"
+            UserKnownHostsFile "$SUITE_SSH/known_hosts"
             IdentitiesOnly yes
             StrictHostKeyChecking yes
             BatchMode yes
@@ -487,21 +486,19 @@ jobs:
             ServerAliveInterval 30
             ServerAliveCountMax 20
           SSH_CONFIG
-          chmod 600 "$HOME/.ssh/config"
+          chmod 600 "$SUITE_SSH/config"
 
       - name: Execute complete headless contract natively on mutsu
         shell: bash
         run: |
           set -euo pipefail
-          build_dir="/Volumes/build/fortemi/builds/suite-${GITHUB_RUN_ID}"
-          output_tar="/Volumes/build/tmp/suite-${GITHUB_RUN_ID}.tar.gz"
+          source scripts/ci/suite-mutsu-scratch.sh
           repo_url="https://git.integrolabs.net/${GITHUB_REPOSITORY}.git"
-          lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-macos-${GITHUB_RUN_ID}.sh"
-          scp scripts/ci/check-suite-macos-prereqs.sh "mutsu-suite:${lock_helper}.prereqs"
-          scp scripts/ci/mutsu-build-lock.sh "mutsu-suite:${lock_helper}"
+          scp -F "$SUITE_SSH/config" scripts/ci/check-suite-macos-prereqs.sh "mutsu-suite:${lock_helper}.prereqs"
+          scp -F "$SUITE_SSH/config" scripts/ci/mutsu-build-lock.sh "mutsu-suite:${lock_helper}"
 
           remote_status=0
-          ssh mutsu-suite bash "$lock_helper" \
+          ssh -F "$SUITE_SSH/config" mutsu-suite bash "$lock_helper" \
             --label "Fortemi-suite-macOS-arm64-${GITHUB_RUN_ID}" \
             --timeout 3600 \
             -- bash -s -- \
@@ -515,28 +512,32 @@ jobs:
           export GITHUB_RUN_ID="$5"
 
           export PATH="/Volumes/build/bt6/cargo/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-          export CARGO_HOME="/Volumes/build/bt6/cargo"
           export RUSTUP_HOME="/Volumes/build/bt6/cargo/rustup"
-          export TMPDIR="/Volumes/build/tmp"
           export GIT_CONFIG_COUNT=1
           export GIT_CONFIG_KEY_0=credential.helper
           export GIT_CONFIG_VALUE_0=
           export GIT_TERMINAL_PROMPT=0
           prereq_script="$6"
           bash "$prereq_script"
+          mkdir "$build_dir"
+          export TMPDIR="$build_dir/tmp"
 
-          mkdir -p "$TMPDIR" "$(dirname "$build_dir")"
+          # shellcheck disable=SC2329 # Called by the EXIT trap.
           cleanup() {
             rm -rf "$build_dir"
           }
-          trap cleanup EXIT INT TERM
+          trap cleanup EXIT
+          trap 'exit 129' HUP
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          mkdir "$TMPDIR"
+          export PIP_CACHE_DIR="$TMPDIR/pip" CARGO_HOME="$TMPDIR/cargo"
 
           printf 'node: %s\n' "$(node --version)"
           printf 'npm: %s\n' "$(npm --version)"
           printf 'python: %s\n' "$(python3 --version)"
           printf 'cargo: %s\n' "$(cargo --version)"
 
-          rm -rf "$build_dir" "$output_tar"
           git init -q "$build_dir"
           git -C "$build_dir" remote add origin "$repo_url"
           git -c credential.helper= -c credential.interactive=never \
@@ -561,24 +562,22 @@ jobs:
           exit "$run_status"
           REMOTE_SCRIPT
 
-          mkdir -p suite-platform-output
-          if ssh mutsu-suite test -f "$output_tar"; then
-            scp "mutsu-suite:${output_tar}" suite-platform-output/macos-arm64.tar.gz
+          mkdir suite-platform-output
+          if ssh -F "$SUITE_SSH/config" mutsu-suite test -f "$output_tar"; then
+            scp -F "$SUITE_SSH/config" "mutsu-suite:${output_tar}" suite-platform-output/macos-arm64.tar.gz
             tar -C suite-platform-output \
               -xzf suite-platform-output/macos-arm64.tar.gz
             rm suite-platform-output/macos-arm64.tar.gz
-            ssh mutsu-suite rm -f "$output_tar"
           fi
           exit "$remote_status"
 
       - name: Cleanup mutsu credential
         if: always()
         run: |
-          lock_helper="/Volumes/build/tmp/mutsu-build-lock-suite-macos-${GITHUB_RUN_ID}.sh"
-          if [[ -f "$HOME/.ssh/config" ]]; then
-            ssh mutsu-suite rm -f "$lock_helper" "${lock_helper}.prereqs" || true
+          if [[ -n "${SUITE_SSH:-}" ]]; then
+            rm -f "$SUITE_SSH"/{mutsu_key,config,known_hosts,host}
+            rmdir "$SUITE_SSH" || true
           fi
-          rm -f "$HOME/.ssh/mutsu_key" "$HOME/.ssh/config" "$HOME/.ssh/known_hosts"
           ci/vault-fetch.sh --cleanup
 
       - name: Upload macOS receipt bundle
@@ -593,6 +592,7 @@ jobs:
     runs-on: matric-builder
     timeout-minutes: 30
     needs: [linux-x86_64, linux-arm64, macos-arm64]
+    if: always()
     steps:
       - name: Checkout exact verifier
         run: |
@@ -608,12 +608,19 @@ jobs:
           RUNNER_MIN_FREE_INODES: ${{ vars.RUNNER_MIN_FREE_INODES }}
         run: bash scripts/ci/check-runner-capacity.sh
 
+      - name: Require fresh receipt workspace
+        run: |
+          mkdir suite-platform-artifacts
+          test ! -e suite-platform-aggregate.json
+          test ! -e hotm-platform-matrix.json
+
       - name: Download platform receipts
         uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a
         with:
           path: suite-platform-artifacts
 
-      - name: Verify exact supported-platform aggregate
+      - name: Verify HotM platform matrix
+        id: hotm_matrix
         run: |
           set -euo pipefail
           linux_artifact="suite-platform-artifacts/suite-platform-linux-x86_64"
@@ -635,11 +642,6 @@ jobs:
             printf '%s\n' "${matches[0]}"
           }
 
-          linux_receipt="$(find_exact_file "$linux_artifact" platform-receipt.json)"
-          linux_arm_receipt="$(
-            find_exact_file "$linux_arm_artifact" platform-receipt.json
-          )"
-          macos_receipt="$(find_exact_file "$macos_artifact" platform-receipt.json)"
           linux_hotm="$(find_exact_file "$linux_artifact" hotm-receipt.json)"
           linux_arm_hotm="$(
             find_exact_file "$linux_arm_artifact" hotm-receipt.json
@@ -667,13 +669,24 @@ jobs:
             "$linux_hotm" "$linux_arm_hotm" "$macos_hotm" \
             --output hotm-platform-matrix.json
 
+      - name: Verify exact supported-platform aggregate
+        if: always()
+        env:
+          X86_RESULT: ${{ needs.linux-x86_64.result }}
+          ARM_RESULT: ${{ needs.linux-arm64.result }}
+          MAC_RESULT: ${{ needs.macos-arm64.result }}
+          HOTM_RESULT: ${{ steps.hotm_matrix.outcome }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CHAIN_SOURCE_SHA"
           python3 scripts/ci/verify-suite-platform-matrix.py aggregate \
-            --platform-receipt "$linux_receipt" \
-            --platform-receipt "$linux_arm_receipt" \
-            --platform-receipt "$macos_receipt" \
+            --artifact-root suite-platform-artifacts \
+            --linux-x86_64 "$X86_RESULT" --linux-arm64 "$ARM_RESULT" \
+            --macos-arm64 "$MAC_RESULT" --hotm-result "$HOTM_RESULT" \
             --output suite-platform-aggregate.json
 
       - name: Upload bounded aggregate receipt
+        if: always()
         uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5
         with:
           name: suite-platform-supported-aggregate
