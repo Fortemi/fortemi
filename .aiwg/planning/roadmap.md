@@ -41,7 +41,7 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-10-19 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
@@ -1025,6 +1025,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+
+- 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
 
 - 2026-10-19 — #1225 / PR #1253: recovered mint-time OIDC client attribution across delegated SSE stream/archive decisions, reconnect and denial; local/API-key and legacy records retain null attribution. Changed-file formatting and seven focused offline cases pass with disposable fixtures. Delivery, exact post-merge main CI and release acceptance remain pending; suite NO-GO is unchanged.
 

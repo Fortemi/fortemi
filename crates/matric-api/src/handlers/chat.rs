@@ -3375,4 +3375,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "chat_endpoint_tests.rs"]
-mod endpoint_tests;
+mod chat_endpoint_tests;
