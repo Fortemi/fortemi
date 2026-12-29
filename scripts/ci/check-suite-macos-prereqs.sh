@@ -9,6 +9,12 @@ for tool in brew git cargo node npm python3; do
   fi
 done
 
+# This preflight is copied to the remote host before checkout.
+if ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'; then
+  echo "Node.js 24+ required for the macOS suite" >&2
+  exit 2
+fi
+
 for formula in postgresql@18 postgis pgvector; do
   if ! brew list --versions "$formula" >/dev/null 2>&1; then
     printf 'Missing macOS suite Homebrew formula: %s\n' "$formula" >&2

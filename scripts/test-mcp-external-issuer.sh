@@ -32,6 +32,7 @@ set -euo pipefail
 remove_docker() { bash "$(dirname "${BASH_SOURCE[0]}")/ci/remove-run-docker.sh" "$@"; }
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+node "$ROOT/scripts/require-node.cjs"
 REDIS_IMAGE="redis:7-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99"
 TESTDB_IMAGE="${TESTDB_IMAGE:-matric-testdb:local}"
 RUN_ID="mcpoidc-${CI_RESOURCE_SCOPE:-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}-${CI_RESOURCE_ATTEMPT:-1}-$$-$(date +%s)"

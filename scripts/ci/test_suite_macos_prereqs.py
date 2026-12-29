@@ -74,6 +74,10 @@ class MacOSPrerequisites(unittest.TestCase):
         self.assertEqual(self.archive.read_text(), "previous output")
         self.assertFalse((self.root / "git.log").exists())
 
+    def test_old_node_fails_before_cleanup_or_checkout(self):
+        self.stub("node", "exit 1")
+        self.assert_untouched(self.run_remote(), "Node.js 24+ required")
+
     def test_missing_formula_fails_before_cleanup_or_checkout(self):
         self.assert_untouched(self.run_remote(), "Homebrew formula: postgis")
 

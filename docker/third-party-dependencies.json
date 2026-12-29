@@ -94,13 +94,56 @@
       "upstream": "https://hub.docker.com/_/node",
       "surfaces": [
         "Dockerfile.bundle",
-        "Dockerfile.mcp",
+        "Dockerfile.mcp"
+      ],
+      "reviewed_at": "2026-12-29",
+      "update_cadence_days": 30,
+      "rollback": "Restore the prior reviewed Node image digest and rebuild the bundle and MCP images.",
+      "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
+    },
+    {
+      "id": "node24-bookworm-slim-ci",
+      "tag": "docker.io/library/node:24-bookworm-slim",
+      "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+      "immutable_reference": "node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+      "role": "ci-only",
+      "privilege_boundary": [
+        "copied-runtime-binaries",
+        "npm-toolchain"
+      ],
+      "source_class": "docker-official-image",
+      "upstream": "https://hub.docker.com/_/node",
+      "surfaces": [
         "build/Dockerfile.builder"
       ],
       "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
-      "rollback": "Restore the prior reviewed Node image digest and rebuild bundle/builder images.",
-      "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
+      "rollback": "Restore the prior reviewed Node digest and rebuild the CI builder.",
+      "mirror_policy": "Mirror the exact tag and multi-architecture digest."
+    },
+    {
+      "id": "node24-ci",
+      "tag": "docker.io/library/node:24",
+      "digest": "sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f",
+      "immutable_reference": "node:24@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f",
+      "role": "ci-only",
+      "privilege_boundary": [
+        "ci-workspace",
+        "npm-toolchain"
+      ],
+      "source_class": "docker-official-image",
+      "upstream": "https://hub.docker.com/_/node",
+      "surfaces": [
+        ".gitea/workflows/ci-builder.yaml",
+        ".gitea/workflows/docsite-build.yml",
+        ".gitea/workflows/docsite-deploy.yml",
+        ".gitea/workflows/scheduled-docs-release.yml",
+        "scripts/ci/main-side-effect.py"
+      ],
+      "reviewed_at": "2026-12-29",
+      "update_cadence_days": 30,
+      "rollback": "Restore the prior reviewed CI digest in workflows, the mutex helper and ci/digests.txt.",
+      "mirror_policy": "Mirror the exact tag and multi-architecture digest."
     },
     {
       "id": "rust192-builder",

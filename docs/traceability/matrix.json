@@ -2,7 +2,7 @@
   "schema": 1,
   "release": "v2026.11.3",
   "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
-  "source_sha256": "5d3334535a6063e88e8da9da8aaae899f415406526145261bc90c9475fb5ef7d",
+  "source_sha256": "402b95dc3fa1f1dea9a7490146f840df076ca2e8799bf1a03ee0cdae6693e7ba",
   "controls": {
     "chat-discovery-destination": {
       "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",

@@ -662,6 +662,7 @@ jobs:
           git -C "$hotm_checkout" fetch --quiet --no-tags --depth=1 \
             origin "$hotm_commit"
           git -C "$hotm_checkout" checkout --quiet --detach FETCH_HEAD
+          node scripts/require-node.cjs
           node "$hotm_checkout/ui/scripts/verify-live-asset-ci-receipt-matrix.cjs" \
             "$linux_hotm" "$linux_arm_hotm" "$macos_hotm" \
             --output hotm-platform-matrix.json
