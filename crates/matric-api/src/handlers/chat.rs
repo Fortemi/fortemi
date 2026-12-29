@@ -1,9 +1,9 @@
 //! Synchronous chat handler — calls the configured generation backend directly,
 //! bypassing the job queue.
 //!
-//! GPU availability is gated by a `tokio::Semaphore` in AppState. When all
-//! permits are taken (by other chat requests or concurrent GPU usage), the
-//! endpoint returns 503 immediately rather than queuing.
+//! After model resolution and validation, generation tries to acquire a GPU
+//! permit from the `tokio::Semaphore` in AppState. If all permits are taken,
+//! the endpoint returns 503 without queuing.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +31,7 @@ use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
 use matric_inference::chat_ollama_cache::DiscoveryFetcher;
-use matric_inference::destination_policy::DestinationSource;
+use matric_inference::destination_policy::{DestinationPolicyError, DestinationSource};
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
 use matric_inference::provider::{chat::ollama_model_key, ProviderConfig};
@@ -339,38 +339,14 @@ pub async fn chat_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Check backend is configured. One immutable runtime snapshot (registry,
-    //    default provider and default backend) serves the whole request, so a
-    //    concurrent configuration hot-swap cannot mix two configurations.
+    // Capture the registry, default backend and its readiness together.
     let runtime = ChatRuntimeSnapshot::capture(&state);
-    if runtime.backend.is_none() {
+
+    let Some(semaphore) = &state.chat_semaphore else {
         return chat_service_unavailable("Chat generation backend is not available", 30);
-    }
-
-    // 2b. Check the provider is currently reachable (#630).
-    // The periodic reachability probe sets this flag; if the provider (e.g.
-    // Ollama) is down or not yet started, fail fast with a retry hint rather
-    // than blocking on a generation request that will time out.
-    if !state.inference_available.load(Ordering::Relaxed) {
-        return chat_service_unavailable("Chat provider is not reachable", 30);
-    }
-
-    // 3. Try to acquire a semaphore permit (non-blocking)
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s,
-        None => {
-            return chat_service_unavailable("Chat generation backend is not available", 30);
-        }
     };
 
-    let permit = match semaphore.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => {
-            return chat_service_unavailable("Chat service is currently at capacity", 5);
-        }
-    };
-
-    // 4. Resolve model — use requested model or fall back to server default
+    // 3. Resolve and validate the model before reserving generation capacity.
     let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
@@ -378,7 +354,7 @@ pub async fn chat_handler(
     let chat_backend = target.backend.clone();
     let model_name = chat_backend.model_name();
 
-    // 6. Build conversation messages
+    // 4. Build conversation messages
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -392,6 +368,11 @@ pub async fn chat_handler(
     }
     prompt.push_str("user: ");
     prompt.push_str(input);
+
+    // 5. Only generation needs the GPU permit.
+    let Ok(permit) = semaphore.try_acquire() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
 
     debug!(
         model = model_name,
@@ -479,6 +460,7 @@ pub async fn chat_handler(
 /// metadata) comes from this snapshot, so a hot-swap mid-request cannot make the
 /// response describe a different configuration than the one that served it.
 struct ChatRuntimeSnapshot {
+    default_available: bool,
     backend: Option<Arc<dyn GenerationBackend>>,
     registry: Arc<ProviderRegistry>,
 }
@@ -487,9 +469,21 @@ impl ChatRuntimeSnapshot {
     fn capture(state: &AppState) -> Self {
         let runtime = state.inference_runtime.read().unwrap();
         Self {
+            default_available: runtime.default_available.unwrap_or(false),
             backend: runtime.generation_backend.clone(),
             registry: runtime.provider_registry.clone(),
         }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn ready_default_backend(&self) -> Result<Arc<dyn GenerationBackend>, Response> {
+        let backend = self.backend.as_ref().ok_or_else(|| {
+            chat_service_unavailable("Chat generation backend is not available", 30)
+        })?;
+        if !self.default_available {
+            return Err(chat_provider_unreachable());
+        }
+        Ok(backend.clone())
     }
 
     fn default_provider(&self) -> &str {
@@ -581,14 +575,9 @@ async fn resolve_chat_target(
     runtime: &ChatRuntimeSnapshot,
     requested: Option<&str>,
 ) -> Result<ChatTarget, Response> {
-    let Some(default_backend) = runtime.backend.clone() else {
-        return Err(chat_service_unavailable(
-            "Chat generation backend is not available",
-            30,
-        ));
-    };
     let registry = &runtime.registry;
     let Some(slug) = requested else {
+        let default_backend = runtime.ready_default_backend()?;
         let provider_id = registry.default_provider().to_owned();
         let model = default_backend.model_name().to_string();
         // No discovery here: the default model is never validated, and any
@@ -606,23 +595,27 @@ async fn resolve_chat_target(
     };
 
     let parsed = registry.parse_chat_slug(slug);
+    let is_default = parsed.provider_id == registry.default_provider();
+    if is_default {
+        // Bare names and qualified selections of the default share its probe.
+        runtime.ready_default_backend()?;
+    }
+    let provider = registry.get_provider(&parsed.provider_id);
+    if !is_default
+        && provider.is_some_and(|p| p.health == matric_inference::ProviderHealth::Unhealthy)
+    {
+        return Err(chat_provider_unreachable());
+    }
     let mut role = configured_role(runtime, &parsed.provider_id, &parsed.model);
     let mut discovered = None;
-    let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" {
-        let provider = registry
-            .get_provider(&parsed.provider_id)
-            .filter(|p| {
-                p.capabilities
-                    .contains(&matric_inference::ProviderCapability::Generation)
-            })
-            .ok_or_else(chat_model_unavailable)?;
-        // Discovery can fail on a healthy generation endpoint, but an absent
-        // catalog must not let generation bypass destination authorization.
-        let backend = approved_ollama_chat_backend(state, registry, provider, &parsed.model)
-            .await
-            .map_err(|_| chat_model_unavailable())?;
-        (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
-        Arc::from(backend)
+    let provider = provider
+        .filter(|p| {
+            p.capabilities
+                .contains(&matric_inference::ProviderCapability::Generation)
+        })
+        .ok_or_else(chat_model_unavailable)?;
+    let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" || !is_default {
+        Arc::from(approved_chat_backend(state, registry, provider, &parsed.model).await?)
     } else {
         Arc::from(
             registry
@@ -630,6 +623,14 @@ async fn resolve_chat_target(
                 .map_err(|_| chat_model_unavailable())?,
         )
     };
+    if parsed.provider_id == "ollama" {
+        (role, discovered) = validate_chat_model(&parsed.model, state, registry, role).await?;
+    }
+    // Successful live Ollama discovery already proved /api/tags reachable.
+    // Otherwise probe the selected alternative before starting generation or SSE.
+    if !is_default && discovered.is_none() && !backend.health_check().await.unwrap_or(false) {
+        return Err(chat_provider_unreachable());
+    }
     Ok(ChatTarget {
         backend,
         registry: registry.clone(),
@@ -644,14 +645,16 @@ fn chat_model_unavailable() -> Response {
     ApiError::BadRequest(CHAT_MODEL_UNAVAILABLE_MESSAGE.to_string()).into_response()
 }
 
-struct ChatModelUnavailable;
+fn chat_provider_unreachable() -> Response {
+    chat_service_unavailable("Chat provider is not reachable", 30)
+}
 
-async fn approved_ollama_chat_backend(
+async fn approved_chat_backend(
     state: &AppState,
     registry: &ProviderRegistry,
     provider: &ProviderConfig,
     model: &str,
-) -> Result<Box<dyn GenerationBackend>, ChatModelUnavailable> {
+) -> Result<Box<dyn GenerationBackend>, Response> {
     let approved = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
         state.inference_destination_policy.authorize(
@@ -661,14 +664,17 @@ async fn approved_ollama_chat_backend(
         ),
     )
     .await
-    .map_err(|_| ChatModelUnavailable)?
-    .map_err(|_| ChatModelUnavailable)?;
+    .map_err(|_| chat_provider_unreachable())?
+    .map_err(|err| match err {
+        DestinationPolicyError::ResolutionFailed => chat_provider_unreachable(),
+        _ => chat_model_unavailable(),
+    })?;
     let client = approved
         .build_client(provider.timeout, false)
-        .map_err(|_| ChatModelUnavailable)?;
+        .map_err(|_| chat_provider_unreachable())?;
     registry
         .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
-        .map_err(|_| ChatModelUnavailable)
+        .map_err(|_| chat_model_unavailable())
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is
@@ -1283,28 +1289,14 @@ pub async fn chat_stream_handler(
         return ApiError::BadRequest("input must not be empty".to_string()).into_response();
     }
 
-    // 2. Backend configured? One immutable runtime snapshot for the request.
+    // Capture the registry, default backend and its readiness together.
     let runtime = ChatRuntimeSnapshot::capture(&state);
-    if runtime.backend.is_none() {
+
+    let Some(semaphore) = &state.chat_semaphore else {
         return chat_service_unavailable("Chat generation backend is not available", 30);
-    }
-
-    // 2b. Provider reachable? (#630)
-    if !state.inference_available.load(Ordering::Relaxed) {
-        return chat_service_unavailable("Chat provider is not reachable", 30);
-    }
-
-    // 3. Acquire an OWNED permit — held for the full stream lifetime.
-    let semaphore = match &state.chat_semaphore {
-        Some(s) => s.clone(),
-        None => return chat_service_unavailable("Chat generation backend is not available", 30),
-    };
-    let permit = match semaphore.try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => return chat_service_unavailable("Chat service is currently at capacity", 5),
     };
 
-    // 4. Resolve model — requested or server default.
+    // 3. Resolve and validate the model before reserving generation capacity.
     let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
@@ -1316,7 +1308,7 @@ pub async fn chat_stream_handler(
     let chat_backend = target.backend;
     let model_name = chat_backend.model_name().to_string();
 
-    // 5. Build conversation messages (same shape as chat_handler).
+    // 4. Build conversation messages (same shape as chat_handler).
     let mut prompt = String::new();
     if let Some(ref ctx) = req.context {
         if let Some(ref history) = ctx.conversation_history {
@@ -1331,13 +1323,18 @@ pub async fn chat_stream_handler(
     prompt.push_str("user: ");
     prompt.push_str(input);
 
+    // 5. The stream task owns the permit for its full lifetime.
+    let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+        return chat_service_unavailable("Chat service is currently at capacity", 5);
+    };
+
     debug!(
         model_len = chat_text_len(&model_name),
         prompt_len = prompt.len(),
         "Starting streaming chat request"
     );
 
-    // 6. Begin streaming. Each stream gets a session id; emitted frames carry an
+    // 5. Begin streaming. Each stream gets a session id; emitted frames carry an
     //    `id` of `{session}-{seq}` and are buffered in Redis for 60s so a
     //    reconnecting client can resume after its `Last-Event-ID` (#815).
     let metrics = state.chat_stream_metrics.clone();
@@ -3361,4 +3358,4 @@ mod tests {
 
 #[cfg(test)]
 #[path = "chat_endpoint_tests.rs"]
-mod endpoint_tests;
+mod chat_endpoint_tests;
