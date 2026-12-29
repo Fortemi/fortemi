@@ -77855,14 +77855,18 @@ not-json
 
     // #1340: concepts/provenance reads bind to their backing note.
     #[tokio::test]
-    async fn note_scoped_concepts_and_provenance_reads_allow_owned_note_for_read_principal() {
+    async fn note_scoped_concepts_follow_hosted_note_read_policy() {
+        assert_hosted_note_read_policy("/concepts").await;
+    }
+
+    #[tokio::test]
+    async fn note_scoped_provenance_follows_hosted_note_read_policy() {
+        assert_hosted_note_read_policy("/provenance").await;
+    }
+
+    async fn assert_hosted_note_read_policy(suffix: &str) {
         let note_id = Uuid::parse_str(NOTE_SCOPED_READ_NOTE_ID).unwrap();
-        for (method, suffix) in [
-            (Method::GET, "/concepts"),
-            (Method::HEAD, "/concepts"),
-            (Method::GET, "/provenance"),
-            (Method::HEAD, "/provenance"),
-        ] {
+        for method in [Method::GET, Method::HEAD] {
             let input = note_scoped_read_input(method.clone(), suffix);
             assert_eq!(
                 route_policy::backing_resource_normalizer(&input),
@@ -77875,24 +77879,29 @@ not-json
             })
             .await;
             assert_eq!(normalized.resource.attrs["resource_id_normalized"], true);
-            authorize_policy_input(
-                &RoleBasedPolicy,
-                &TracingSink,
-                &read_api_key_auth(),
-                &normalized,
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{method} {suffix} must allow an owned note"));
+            for (scope, expected) in [
+                ("read", Ok(())),
+                ("write", Ok(())),
+                ("mcp", Err(StatusCode::FORBIDDEN)),
+            ] {
+                let auth = Auth {
+                    principal: AuthPrincipal::ApiKey {
+                        key_id: Uuid::new_v4(),
+                        scope: scope.to_string(),
+                    },
+                };
+                let result =
+                    authorize_policy_input(&RoleBasedPolicy, &TracingSink, &auth, &normalized)
+                        .await
+                        .map_err(|response| response.status());
+                assert_eq!(result, expected, "{method} {suffix} with {scope} scope");
+            }
         }
-    }
 
-    #[tokio::test]
-    async fn note_scoped_reads_deny_cross_tenant_or_missing_note_like_note_route() {
         // The production lookup is tenant-predicated, so a foreign-tenant note
         // is indistinguishable from a missing one: Ok(false).
-        let mut statuses = Vec::new();
-        for suffix in ["", "/concepts", "/provenance"] {
-            let input = note_scoped_read_input(Method::GET, suffix);
+        for path in ["", suffix] {
+            let input = note_scoped_read_input(Method::GET, path);
             let normalized =
                 normalize_note_route_policy_input(input, |_lookup_id| async move { Ok(false) })
                     .await;
@@ -77905,10 +77914,8 @@ not-json
             )
             .await
             .expect_err("missing or cross-tenant note must fail closed");
-            statuses.push(response.status());
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET {path}");
         }
-        assert_eq!(statuses[0], StatusCode::FORBIDDEN);
-        assert!(statuses.iter().all(|status| *status == statuses[0]));
     }
 
     #[tokio::test]

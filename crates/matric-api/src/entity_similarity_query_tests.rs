@@ -166,6 +166,7 @@ async fn entity_similarity_query_real_router_k_limits_filters_and_rejections(adm
     );
     for (suffix, expected) in [
         ("", 10),
+        ("&k=10", 10),
         ("&k=40", 40),
         ("&k=1", 1),
         ("&k=0", 1),
