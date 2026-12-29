@@ -64,7 +64,22 @@ pub async fn schedule_post_batch_maintenance_with_reason(
         return Ok(None);
     }
     validate_schema_name(schema)?;
-    if pending_analyze_exists(pool, schema).await? {
+    let mut connection = pool.acquire().await?;
+    schedule_post_batch_maintenance_tx(&mut connection, schema, set_id, changed_rows, reason).await
+}
+
+/// Allow the journal and the maintenance queue entry to settle atomically.
+pub(crate) async fn schedule_post_batch_maintenance_tx(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    set_id: Uuid,
+    changed_rows: i64,
+    reason: Option<&str>,
+) -> Result<Option<Uuid>> {
+    if !needs_post_batch_maintenance(changed_rows) {
+        return Ok(None);
+    }
+    if pending_analyze_exists(connection, schema).await? {
         return Ok(None);
     }
     let payload = serde_json::to_value(AnalyzeEmbeddingJobPayload {
@@ -84,23 +99,23 @@ pub async fn schedule_post_batch_maintenance_with_reason(
     .bind(JobType::AnalyzeEmbedding.as_str())
     .bind(JobType::AnalyzeEmbedding.default_priority())
     .bind(payload)
-    .fetch_optional(pool)
+    .fetch_optional(connection)
     .await
     .map_err(Error::Database)
 }
 
-async fn pending_analyze_exists(pool: &Pool<Postgres>, schema: &str) -> Result<bool> {
+async fn pending_analyze_exists(connection: &mut sqlx::PgConnection, schema: &str) -> Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM public.job_queue
-            WHERE job_type = $1::job_type
+            WHERE tenant_id=current_setting('app.current_tenant')::uuid AND job_type = $1::job_type
               AND status IN ('pending'::job_status, 'running'::job_status)
               AND payload->>'schema' = $2
         )",
     )
     .bind(JobType::AnalyzeEmbedding.as_str())
     .bind(schema)
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await
     .map_err(Error::Database)
 }
