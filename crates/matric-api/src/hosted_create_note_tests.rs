@@ -65,7 +65,6 @@ fn hosted_creation_no_revision_and_explicit_title_preserve_pipeline_selection() 
 #[derive(Clone)]
 struct Identity {
     tenant_id: Uuid,
-    user_id: Uuid,
 }
 
 async fn inject_identity(
@@ -107,7 +106,7 @@ async fn inject_identity(
             fortemi_auth_core::PrincipalKind::Human
         };
         request.extensions_mut().insert(RequestPrincipal {
-            user_id: Some(identity.user_id),
+            user_id: Some(hosted_test_user_id(identity.tenant_id)),
             tenant_id: Some(identity.tenant_id),
             iss: "https://issuer.example".to_string(),
             sub: "hosted-create-regression".to_string(),
@@ -188,10 +187,7 @@ fn hosted_router(state: AppState, pool: sqlx::PgPool, tenant: Uuid) -> Router {
             tenant_scope_middleware,
         ))
         .layer(axum::middleware::from_fn(inject_identity))
-        .layer(Extension(Identity {
-            tenant_id: tenant,
-            user_id: hosted_test_user_id(tenant),
-        }))
+        .layer(Extension(Identity { tenant_id: tenant }))
         .layer(Extension(ArchiveContext::default()))
         .with_state(state)
 }

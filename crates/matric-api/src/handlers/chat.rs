@@ -623,7 +623,10 @@ async fn resolve_chat_target(
         })
         .ok_or_else(chat_model_unavailable)?;
     let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" || !is_default {
-        Arc::from(approved_chat_backend(state, registry, provider, &parsed.model).await?)
+        let backend = approved_chat_backend(state, registry, provider, &parsed.model)
+            .await
+            .map_err(|response| *response)?;
+        Arc::from(backend)
     } else {
         // Operator-configured generation exception (docs/content/api.md):
         // the slug selects a registered provider and model, never the URL.
@@ -664,7 +667,7 @@ async fn approved_chat_backend(
     registry: &ProviderRegistry,
     provider: &ProviderConfig,
     model: &str,
-) -> Result<Box<dyn GenerationBackend>, Response> {
+) -> Result<Box<dyn GenerationBackend>, Box<Response>> {
     let approved = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
         state.inference_destination_policy.authorize(
@@ -684,7 +687,7 @@ async fn approved_chat_backend(
         .map_err(|_| chat_provider_unreachable())?;
     registry
         .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
-        .map_err(|_| chat_model_unavailable())
+        .map_err(|_| Box::new(chat_model_unavailable()))
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is

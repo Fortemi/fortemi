@@ -1467,7 +1467,7 @@ struct AppState {
     /// Extraction strategies that are actually registered and available.
     extraction_strategies: Vec<String>,
     /// Hot-swappable inference runtime for generation backend + provider registry (#569).
-    /// Use accessor methods `generation_backend()` and `provider_registry()` for reads.
+    /// Read the backend, registry and availability together under one read lock.
     inference_runtime: Arc<std::sync::RwLock<InferenceRuntime>>,
     /// Pause state for global and per-archive job processing control (Issue #466).
     pause_state: Option<PauseState>,
@@ -1510,15 +1510,6 @@ impl AppState {
         tokio::spawn(async move {
             probe.run(&runtime, &bus, &db).await;
         });
-    }
-
-    /// Get the current generation backend (clones the Arc, drops lock immediately).
-    fn generation_backend(&self) -> Option<Arc<dyn GenerationBackend>> {
-        self.inference_runtime
-            .read()
-            .unwrap()
-            .generation_backend
-            .clone()
     }
 
     /// Get the current provider registry (clones the Arc, drops lock immediately).
@@ -10815,6 +10806,7 @@ impl BearerValidationFailure {
         }
     }
 
+    #[cfg(feature = "hosted-auth")]
     fn too_many_requests() -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -11724,7 +11716,7 @@ async fn admit_route_archive_targets(
     enforce_route_archive_isolation(state, request.method(), request.extensions()).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted-auth"))]
 async fn archive_isolation_middleware(
     State(state): State<AppState>,
     mut request: axum::http::Request<Body>,
