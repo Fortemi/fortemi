@@ -994,6 +994,7 @@ Single-user desktop product; no multi-tenancy or advanced OAuth.
 - [ ] **Advanced OAuth** (decided 2026-06-23): #1003 capabilities/profile source-of-truth → #943 (P0) consent/redirect → #972/#944 CIMD-first + gated DCR → #941 PKCE/S256 + client-auth → #917 resource/audience (API+MCP) → #924 scope cleanup → #1005 same-client introspection/revocation.
 - [ ] **KMS** #897 (P0) AWS launch contract + #910; #911 moved to Enterprise KMS #1; OpenBao is an active on-prem launch dependency, GCP is follow-on. **PKE** #947/#948.
 - [ ] **Privacy/DSAR** #900 / #969 / #892 / #961 (retention); **inbound connectors** #988 / #920 / #968; **realtime/Twilio** #952 / #981 / #986 / #951 / #953.
+- [~] **#1358 Synthetic DFIR custody rehearsal** — [Local evidence record](../../docs/ops/dfir-custody-rehearsal.md) covers scoped PostgreSQL export and offline replay. Independent custody and deployment-specific controls remain open.
 
 ## Phase 3 — Universal Model Gateway / Bridge  (milestones #60 foundation, #61 expansion)
 
@@ -1838,3 +1839,7 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   API tests passed, including a stored Dalek 2 fixture. Both CLI versions
   decrypted each other's output. The separate auth consumer's deny check
   still rejects yanked Serde 1.0.229 packages.
+- 2026-12-29 — #1358 passed 14 local tests and replayed eight synthetic
+  events from an extracted archive. Tenant denial, grant revocation, write
+  recovery and unchanged audit rows verified. No production acquisition or
+  external retention claim.
