@@ -299,6 +299,7 @@ mod tests {
             family: Some("testfam".to_string()),
             parameter_size: Some("7B".to_string()),
             quantization: Some("Q4_K_M".to_string()),
+            context_window: None,
             has_known_capabilities: false,
             capabilities: None,
         }

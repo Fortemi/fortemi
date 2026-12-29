@@ -2,7 +2,7 @@
   "schema": 1,
   "release": "v2026.11.3",
   "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
-  "source_sha256": "eaaed1d6cbcf2eee6bd6306531f92424332d94962eefdaf464dc5cd34f2629de",
+  "source_sha256": "0fd2985da2ed1a5b3d4d6ff78ce72028c96a1891bd2e04161883a07e1d6fba93",
   "controls": {
     "chat-discovery-destination": {
       "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",
@@ -10,14 +10,20 @@
       "profiles": ["community", "hosted"],
       "implementation": [
         "crates/matric-api/src/handlers/chat.rs#list_chat_models",
+        "crates/matric-inference/src/discovery.rs#discover_models",
+        "crates/matric-inference/src/discovery/ollama_details.rs#context_window",
         "crates/matric-inference/src/chat_context.rs#fetch_openai_compatible_models_with_limits",
         "crates/matric-inference/src/destination_policy.rs#authorize_with_resolver"
       ],
       "tests": [
         "crates/matric-api/src/handlers/chat.rs#test_build_model_info_unknown_model_gets_default_window",
+        "crates/matric-api/src/handlers/chat_discovery_tests.rs#unknown_generation_models_keep_a_positive_window_over_http",
+        "crates/matric-api/src/handlers/chat_discovery_tests.rs#ollama_tag_windows_follow_cache_freshness_and_model_role",
         "crates/matric-inference/src/chat_context.rs#fetch_models_sends_bearer_and_parses"
       ],
       "negative_tests": [
+        "crates/matric-api/src/handlers/chat.rs#test_build_model_info_embedding_is_marked_and_not_defaulted",
+        "crates/matric-inference/src/discovery/ollama_details.rs#tag_context_uses_the_first_positive_integer",
         "crates/matric-inference/src/chat_context.rs#fetch_rejects_oversized_chunked_body_without_content_length",
         "crates/matric-inference/src/destination_policy.rs#hosted_rejects_mixed_public_and_private_dns_answers",
         "crates/matric-inference/src/destination_policy.rs#approved_client_does_not_follow_redirects"
