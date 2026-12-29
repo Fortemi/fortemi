@@ -1804,3 +1804,9 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   semantic/hybrid baselines, HTTP/provider regeneration, and independent held-out
   relevance remain open. Local delivery only; original Git metadata is read-only,
   so branch commits are provided in a Git bundle for operator import.
+
+- [x] 2026-12-28 — #1371, #1372 and #1373 verified locally. Chat catalog
+  failures without a fallback return a 503 problem. Model names round-trip
+  to their original provider, and Ollama accepts an omitted `:latest` tag
+  while keeping other tags exact. All 84 provider and discovery tests and
+  94 chat tests passed. Delivery remains local.

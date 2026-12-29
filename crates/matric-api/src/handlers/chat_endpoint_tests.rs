@@ -909,25 +909,20 @@ async fn no_model_sync_post_does_not_wait_on_a_hung_ollama_discovery() {
 }
 
 #[tokio::test]
-async fn no_model_stream_post_skips_discovery_entirely() {
+async fn no_model_stream_post_does_not_wait_on_a_hung_ollama_discovery() {
     let (state, log) = hung_tags_default_ollama().await;
     let permits = state.chat_semaphore.clone().unwrap();
 
-    let started = std::time::Instant::now();
-    let status = stream_post(&state, None).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "stream must start without discovery, took {:?}",
-        started.elapsed()
-    );
-    wait_for_hits(&log.chat_hits, 1).await;
+    let done = tokio::time::timeout(Duration::from_secs(2), stream_done_frame(&state, None))
+        .await
+        .expect("stream must finish without waiting for discovery");
+    assert_eq!(done["model"], "custom-local:1b");
     assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    wait_for_hits(&log.tags_hits, 1).await;
     assert_eq!(
         log.tags_hits.load(Ordering::SeqCst),
-        0,
-        "no discovery at all"
+        1,
+        "background refresh"
     );
 
     // The stream task finishes and returns the permit.
@@ -1731,3 +1726,6 @@ async fn live_ollama_override_survives_registry_rebuild_and_preserves_other_defa
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
 }
+
+#[path = "chat_discovery_tests.rs"]
+mod discovery;
