@@ -50,6 +50,16 @@ class ThirdPartyDependencyTests(unittest.TestCase):
     def test_repository_passes_as_of_fixture_date(self) -> None:
         self.assertEqual(MODULE.verify(ROOT, today=FIXTURE_DATE), [])
 
+    def test_shipped_node_runtime_matches_digest_manifest(self) -> None:
+        tag = "node:24-bookworm-slim"
+        rows = (ROOT / "ci/digests.txt").read_text(encoding="utf-8").splitlines()
+        pins = [row.split()[2] for row in rows if row.split()[:2] == ["container", tag]]
+        self.assertEqual(len(pins), 1)
+        for filename in ("Dockerfile.bundle", "Dockerfile.mcp"):
+            with self.subTest(filename=filename):
+                sources = MODULE.FROM.findall((ROOT / filename).read_text(encoding="utf-8"))
+                self.assertEqual([ref for ref in sources if ref.startswith("node:")], [f"{tag}@{pins[0]}"])
+
     def test_review_date_boundary(self) -> None:
         with self.fixture_root() as root:
             path = root / MODULE.MANIFEST

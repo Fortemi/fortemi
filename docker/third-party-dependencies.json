@@ -93,13 +93,11 @@
       "source_class": "docker-official-image",
       "upstream": "https://hub.docker.com/_/node",
       "surfaces": [
-        "Dockerfile.bundle",
-        "Dockerfile.mcp",
         "build/Dockerfile.builder"
       ],
       "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
-      "rollback": "Restore the prior reviewed Node image digest and rebuild bundle/builder images.",
+      "rollback": "Restore the prior reviewed Node image digest and rebuild the CI builder.",
       "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
     },
     {
@@ -269,6 +267,28 @@
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rerun the reference-realm case matrix.",
       "mirror_policy": "Mirror the exact tag and digest; the test must retain @sha256 verification."
+    },
+    {
+      "id": "node24-bookworm-runtime",
+      "tag": "docker.io/library/node:24-bookworm-slim",
+      "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+      "immutable_reference": "node:24-bookworm-slim@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+      "role": "mcp-runtime-base-and-bundle-source",
+      "privilege_boundary": [
+        "runtime-filesystem",
+        "copied-runtime-binaries",
+        "npm-toolchain"
+      ],
+      "source_class": "docker-official-image",
+      "upstream": "https://hub.docker.com/_/node",
+      "surfaces": [
+        "Dockerfile.bundle",
+        "Dockerfile.mcp"
+      ],
+      "reviewed_at": "2026-12-29",
+      "update_cadence_days": 30,
+      "rollback": "Restore the prior reviewed Node image digest and rebuild the bundle and standalone MCP images.",
+      "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
     }
   ],
   "package_feeds": [],
