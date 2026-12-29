@@ -156,18 +156,6 @@ fn is_likely_vision_model(name: &str) -> bool {
         || lower.contains("vision")
 }
 
-/// Check if a model name matches known embedding model patterns.
-fn is_likely_embedding_model(name: &str) -> bool {
-    let lower = name.to_lowercase();
-    lower.contains("embed")
-        || lower.contains("nomic")
-        || lower.contains("mxbai")
-        || lower.contains("bge")
-        || lower.contains("minilm")
-        || lower.contains("e5-")
-        || lower.contains("gte-")
-}
-
 /// List available models from all configured backends.
 ///
 /// Queries Ollama for language, embedding, and vision models, and the Whisper
@@ -182,12 +170,13 @@ fn is_likely_embedding_model(name: &str) -> bool {
 pub async fn list_models(
     State(state): State<AppState>,
 ) -> Result<Json<ListModelsResponse>, ApiError> {
-    let registry = state.provider_registry();
+    let runtime = super::chat::ChatRuntimeSnapshot::capture(&state);
+    let registry = &runtime.registry;
 
     // Determine configured defaults from active provider routing.
     let backend = OllamaBackend::from_env();
-    let default_gen = state
-        .generation_backend()
+    let default_gen = runtime
+        .backend
         .as_ref()
         .map(|b| b.model_name().to_string())
         .unwrap_or_else(|| matric_core::GenerationBackend::model_name(&backend).to_string());
@@ -218,7 +207,10 @@ pub async fn list_models(
                 let mut capabilities = Vec::new();
                 let mut default_for = Vec::new();
 
-                let is_embed = is_likely_embedding_model(&m.name);
+                let is_embed = matric_inference::chat_context::is_embedding_only(
+                    runtime.ollama_role(&m),
+                    &m.name,
+                );
                 let is_vision = is_likely_vision_model(&m.name);
 
                 if is_embed {

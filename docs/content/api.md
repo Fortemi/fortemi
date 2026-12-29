@@ -3006,7 +3006,23 @@ curl -X POST http://localhost:3000/api/v1/audio/transcribe \
 
 ## Chat
 
-Synchronous LLM conversation endpoint. Bypasses the job queue and calls Ollama directly. GPU concurrency is gated by a semaphore (`CHAT_MAX_CONCURRENT`, default 1) — returns 503 when all inference threads are busy.
+Synchronous LLM conversation endpoint. Bypasses the job queue and calls the selected generation backend directly. GPU concurrency is gated by a semaphore (`CHAT_MAX_CONCURRENT`, default 1) — returns 503 when all inference threads are busy.
+
+### Configured generation destinations
+
+Both chat POST endpoints accept a model slug. The operator controls provider
+URLs and credentials. The following generation paths have an explicit exception
+from per-request destination authorization and DNS pinning.
+
+- Omitting the model reuses the configured default backend.
+- Selecting OpenAI, OpenRouter or llama.cpp by slug uses the registered endpoint
+  through `ProviderRegistry::resolve_generation_boxed`. The OpenAI-compatible
+  client disables redirects and proxies but resolves DNS normally.
+
+Operators must trust these endpoints and their DNS and restrict outbound access
+at the network boundary. This exception does not cover request-supplied URLs.
+Explicit Ollama selection and provider catalog refreshes use a destination
+approved by the outbound policy and a client pinned to the approved addresses.
 
 ### Send Chat Message
 
@@ -3063,6 +3079,7 @@ Each message in `conversation_history`:
     "kind": "chat",
     "context_window": 32768,
     "context_window_source": "registry",
+    "context_window_stale": false,
     "estimated_available_context": 32568,
     "max_output_tokens": 8192,
     "supports_thinking": true,
@@ -3081,7 +3098,8 @@ Each message in `conversation_history`:
 | `model` | string | Canonical model slug (bare for the default provider, provider-qualified otherwise); identical to the matching `GET /api/v1/chat/models` entry |
 | `kind` | string | `chat` or `embedding` |
 | `context_window` | integer | Context window in tokens, resolved the same way as in the model list |
-| `context_window_source` | string | `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`; only `config` and `provider` are confirmed runtime values |
+| `context_window_source` | string | `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown` |
+| `context_window_stale` | boolean | When true, label the limit and available budget as stale. The last successful provider report has reached its freshness limit. |
 | `estimated_available_context` | integer | Context remaining after system prompt overhead |
 | `max_output_tokens` | integer | Maximum output tokens per response |
 | `supports_thinking` | boolean | Whether the model supports chain-of-thought reasoning |
@@ -3151,6 +3169,7 @@ Returns the configured models capable of chat: installed Ollama models plus the 
       "kind": "chat",
       "context_window": 32768,
       "context_window_source": "registry",
+      "context_window_stale": false,
       "estimated_available_context": 32568,
       "max_output_tokens": 8192,
       "supports_thinking": true,
@@ -3164,6 +3183,7 @@ Returns the configured models capable of chat: installed Ollama models plus the 
       "kind": "chat",
       "context_window": 8192,
       "context_window_source": "default",
+      "context_window_stale": false,
       "estimated_available_context": 7992,
       "max_output_tokens": 0,
       "supports_thinking": false,
@@ -3177,8 +3197,8 @@ Returns the configured models capable of chat: installed Ollama models plus the 
 ```
 
 - `kind` is `chat` or `embedding`. Use it, not `context_window == 0`, to tell embedding models apart.
-- `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported runtime context (the provider's `/models` response), the static model registry, an estimate from a provider-reported training maximum, and finally a heuristic default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier: `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`. Only `config` and `provider` are confirmed runtime values; `provider_training_estimate` (for example llama.cpp `meta.n_ctx_train`, capped at the default window) and `default` are estimates, because a server may run with a smaller context than the model was trained for. Set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact budgeting.
-- Provider metadata is fetched best-effort through the outbound destination policy and cached; a failure never fails the request, the entry is listed from the lower tiers.
+- `context_window` is always greater than 0 for `kind: "chat"`. It resolves in order from operator config (`MATRIC_CHAT_CONTEXT_WINDOWS`), provider-reported runtime context (the provider's `/models` response), the static model registry, an estimate from a provider-reported training maximum, and finally a heuristic default (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). `context_window_source` names the tier: `config`, `provider`, `registry`, `provider_training_estimate`, `default` or `unknown`. Use `config` or a fresh `provider` value for runtime budgeting. Treat a stale provider limit as historical. Both `provider_training_estimate` (for example llama.cpp `meta.n_ctx_train`, capped at the default window) and `default` are estimates, because a server may run with a smaller context than the model was trained for. Set `MATRIC_CHAT_CONTEXT_WINDOWS` for exact budgeting.
+- Provider metadata refreshes use the outbound destination policy. After a failed refresh, clients may receive the last known limit with `context_window_stale: true`. Once the cache reaches its maximum age, the server falls back to lower tiers.
 - `model` is the slug to send back in chat requests: bare for the default provider, provider-qualified (`ollama:name`, `llamacpp:name`, `openai:name`) otherwise. The chat response `model_info.model` carries the same slug and the same resolved metadata for the same selection, and the request `model` accepts any configured provider's slug.
 - Numeric fields with no known value (`max_output_tokens`, `speed_tok_s`) are `0`. `default_model` is the model the server uses when a chat request names none.
 

@@ -556,5 +556,5 @@
     }
   ],
   "allPassed": true,
-  "scope": "pinned digest availability and raw-byte identity; no vulnerability or runtime qualification"
+  "scope": "pinned digest availability and raw-byte identity only; excludes mutable tag observations, vulnerability and runtime qualification"
 }
