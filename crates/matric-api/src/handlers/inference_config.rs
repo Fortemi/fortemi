@@ -2353,15 +2353,13 @@ pub async fn update_inference_config(
 
     info!("inference_override persisted via POST /api/v1/inference/config");
 
-    {
-        let mut rt = state.inference_runtime.write().unwrap();
-        if let Some(new_backend) = pending_generation_backend {
-            rt.generation_backend = Some(new_backend);
-            info!("Ollama backend hot-swapped from POST /api/v1/inference/config");
-        }
-        rt.provider_registry = pending_provider_registry;
-        info!("Provider registry rebuilt from POST /api/v1/inference/config");
+    if let Some(new_backend) = pending_generation_backend {
+        state.replace_generation_backend(Some(new_backend), pending_provider_registry);
+        info!("Ollama backend hot-swapped from POST /api/v1/inference/config");
+    } else {
+        state.inference_runtime.write().unwrap().provider_registry = pending_provider_registry;
     }
+    info!("Provider registry rebuilt from POST /api/v1/inference/config");
 
     // 5. Build current effective config + emit hot-swap event (#657).
     let current_typed = build_effective_config(Some(&merged));
@@ -2546,11 +2544,7 @@ pub async fn delete_inference_config(
         .resolve_default_generation_boxed()
         .map(std::sync::Arc::from)
         .ok();
-    {
-        let mut rt = state.inference_runtime.write().unwrap();
-        rt.generation_backend = new_backend;
-        rt.provider_registry = new_registry;
-    }
+    state.replace_generation_backend(new_backend, new_registry);
 
     // 3. Build effective config + emit reset event (#657).
     //
