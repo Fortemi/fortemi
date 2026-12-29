@@ -1,7 +1,7 @@
 //! Live regression cases: the caller owns a fresh migrated disposable DATABASE_URL.
 //! Missing DB configuration is a failure, including in required-live mode.
 use super::*;
-use futures::{channel::mpsc, stream};
+use futures::{channel::mpsc, stream, StreamExt};
 use matric_db::EmbeddingImportRunReport;
 use serde_json::Value;
 use std::time::Duration;
@@ -96,6 +96,19 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
         let before = effects(&db, set_id, &source).await;
         let (sender, receiver) = mpsc::unbounded::<Result<Vec<u8>, std::io::Error>>();
         sender.unbounded_send(Ok(manifest.clone())).unwrap();
+        let (observed, waiting) = tokio::sync::oneshot::channel();
+        let mut observed = Some(observed);
+        let receiver = receiver.inspect(move |_| {
+            if let Some(tx) = observed.take() {
+                let _ = tx.send(());
+            }
+        });
+        // Pause the first write after admission, leaving status reads available.
+        let mut gate = db.pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE source_import_batch IN SHARE MODE")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
         let task_repo = PgEmbeddingImportRepository::new(db.pool.clone());
         let task_slug = slug.clone();
         let mut task = AbortOnDrop(tokio::spawn(async move {
@@ -104,8 +117,11 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
                 .await
         }));
 
-        // The body sender stays open and empty: completion is impossible until we
-        // release it. Observe the committed row, never a guessed sleep interval.
+        waiting.await.unwrap();
+        assert!(raw_run(&db, set_id, &run_id).await.is_none());
+        let input = [manifest.clone(), body.clone()].concat();
+        sender.unbounded_send(Ok(body)).unwrap();
+        drop(sender);
         let applying = timeout(Duration::from_secs(10), async {
             loop {
                 if let Some(row) = raw_run(&db, set_id, &run_id).await {
@@ -119,7 +135,7 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
             }
         })
         .await
-        .expect("start_run must commit while body is paused");
+        .expect("validated input must be admitted before source writes");
         assert!(!task.0.is_finished());
         assert_eq!(applying["status"], "applying");
         assert_eq!(applying["finished_at"], Value::Null);
@@ -153,22 +169,19 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
             initial_report(&run_id)
         );
 
-        // An open second body contains only the manifest. Refusal must happen
-        // before reading its body or attempting another start_run INSERT.
-        let (retry_sender, retry_receiver) = mpsc::unbounded::<Result<Vec<u8>, std::io::Error>>();
-        retry_sender.unbounded_send(Ok(manifest.clone())).unwrap();
-        let error = timeout(
-            Duration::from_secs(5),
-            repo.import_run_ndjson("public", &slug, retry_receiver, LINE_LIMIT, None, None),
-        )
-        .await
-        .expect("duplicate refusal must not wait for body")
-        .unwrap_err();
-        assert!(
-            matches!(error, matric_core::Error::InvalidInput(ref message)
-            if message == matric_db::vector_import::IMPORT_RUN_IN_PROGRESS)
-        );
-        drop(retry_sender);
+        let error = repo
+            .import_run_ndjson(
+                "public",
+                &slug,
+                stream::iter([Ok::<_, std::io::Error>(input.clone())]),
+                LINE_LIMIT,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error,matric_core::Error::InvalidInput(ref message)
+            if message == matric_db::vector_import::IMPORT_RUN_IN_PROGRESS));
         // Exercise the folder admission path against the same paused original.
         let root = tempfile::tempdir().unwrap();
         let folder = write_run(
@@ -197,8 +210,7 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
         assert_eq!(effects(&db, set_id, &source).await, before);
         assert!(!task.0.is_finished());
 
-        sender.unbounded_send(Ok(body)).unwrap();
-        drop(sender); // EOF permits the original import to finish exactly once.
+        gate.rollback().await.unwrap();
         let report = (&mut task.0)
             .await
             .expect("import task")
@@ -225,7 +237,7 @@ async fn applying_report_is_persisted_readable_and_duplicate_cannot_admit() {
             .import_run_ndjson(
                 "public",
                 &slug,
-                stream::iter(vec![Ok::<_, std::io::Error>(manifest)]),
+                stream::iter(vec![Ok::<_, std::io::Error>(input)]),
                 LINE_LIMIT,
                 None,
                 None,
@@ -337,6 +349,18 @@ async fn legacy_applying_reads_are_nonmutating_but_completed_corruption_is_error
                 .finished_at
                 .is_some());
         }
+        let legacy = write_run(
+            root.path(),
+            &legacy_id,
+            Some(&second_id),
+            &space_id,
+            vec![],
+            vec![],
+        );
+        assert!(repo
+            .import_run_folder("public", &slug, legacy.path(), None, None)
+            .await
+            .is_err());
         assert_eq!(legacy_before["report"], json!({}));
         assert_eq!(legacy_before["inserted_count"], 7);
         assert_eq!(
@@ -386,3 +410,6 @@ async fn legacy_applying_reads_are_nonmutating_but_completed_corruption_is_error
     .await
     .expect("live legacy readability regression bounded");
 }
+
+#[path = "recovery.rs"]
+mod recovery;

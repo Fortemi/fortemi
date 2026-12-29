@@ -41,7 +41,7 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-29 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
@@ -454,6 +454,7 @@ Detailed evidence and cleanup recommendations: `.aiwg/planning/issue-roadmap-aud
 
 **Gating:** none — start here. Most other phases consume these.
 
+- [~] **#1314** External embedding imports now validate complete uploads, fence writers by PostgreSQL session and attempt, and checkpoint each page with its effects. [Recovery instructions](../../docs/operations/embedding-import-recovery.md) cover exact resubmission and legacy reconciliation. Local verification only. Delivery and release qualification remain open.
 - [~] **#1081** full-fidelity suite portability and schema-parity claim gate. The exact `2.0.0/full-v1` authority-to-React/core-to-HotM matrix passes on Linux x86_64, Linux arm64, and macOS arm64, but unqualified portability/parity/complete-backup claims remain `NO-GO` pending the independent final audit. Windows is explicitly deferred in #1096.
 - [~] **#1090 → #1091** cross-repository source identity then typed retrieval. `fortemi-react v2026.8.0` ships the #404 source-upsert and #405 typed-retrieval consumers at `4c335a86804dcf5f306218459ccccd8137ceafda`; remaining work is the Fortemi authority implementation/revision plus shared server/PGlite/RecordStore/provider fixtures, hashes, and receipts. #1091 remains sequenced after #1090.
 - [~] **#1092** previewable graph purge and content-free deletion receipts. `fortemi-react v2026.8.0` ships the #406 PGlite/RecordStore consumer; remaining work is the authority-owned #1092/#900/#719 contract, server/shared conformance, crash/resume, and restore-time re-erasure evidence. Preserve ADR-102 validation and claim boundaries.
@@ -1078,6 +1079,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+
+- 2026-12-29 — #1314 passed disposable PostgreSQL and HTTP tests for truncated uploads, client reset, worker deadline, process restart, stale ownership, lost commit replies and failed settlement. Legacy #1313 decoding remains strict.
 
 - 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
 

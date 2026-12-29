@@ -7,3 +7,4 @@
 ## [2026-12-29 04:01] update | roadmap: #1367 reconciled CI dependency deadlines for December 28 and 29. Reviews and feed exception decisions remain open.
 ## [2026-12-29 04:06] update | roadmap: #1371–1373 chat catalog 503, provider routing and Ollama tags verified locally. 178 tests passed.
 ## [2026-12-29 04:15] update | roadmap: advanced #1378 — Ollama chat and discovery share the updated endpoint. All 69 targeted tests passed.
+## [2026-12-29 06:02] update | roadmap: advanced #1314 — checkpointed external embedding imports and verified exact replay in disposable PostgreSQL and HTTP fixtures.
