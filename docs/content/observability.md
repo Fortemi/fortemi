@@ -110,9 +110,18 @@ user ids, note content, raw paths or URLs.
 | `fortemi.inference.duration` | Histogram | `s` | `fortemi.inference.operation` (`embed`, `generate`, `generate_json`), `fortemi.inference.provider` (`ollama`, `openai_compatible`), `fortemi.outcome` (`ok`, `error`) |
 | `fortemi.db.pool.connections` | Gauge | `{connection}` | `fortemi.db.pool.state` (`idle`, `used`) for the primary pool |
 | `fortemi.db.pool.max_connections` | Gauge | `{connection}` | none |
+| `fortemi.rate_limit.limit` | Gauge | `{request}` | `fortemi.rate_limit.bucket` for the local quota selected at admission |
+| `fortemi.rate_limit.remaining` | Gauge | `{request}` | Same bucket, remaining requests at the last decision, zero on denial |
 | `fortemi.quota.admission.decisions` | Counter | `{decision}` | `fortemi.quota.decision` (`allowed`, `rejected`, `unavailable`, `invalid`); Redis request-quota gate |
 | `fortemi.kms.operations` | Counter | `{operation}` | `fortemi.kms.operation` (`seal`, `unseal`, `rewrap`, `health_canary`, `startup_canary`; `sign`, `verify`, `rotate` when a consumer uses them), `fortemi.outcome` (`ok`, `error`), `fortemi.kms.failure_class` (`none` or a key failure class such as `throttled`, `access_denied`, `key_disabled`, `provider_unavailable`, `context_mismatch`), `fortemi.kms.retryability` (`none`, `retryable`, `terminal`) |
 | `fortemi.kms.operation.duration` | Histogram | `s` | Same attributes as `fortemi.kms.operations` |
+
+With client overrides enabled, each local admission decision records both
+rate-limit gauges. Bucket 0 is the shared default. Buckets 1 onward follow
+the configured client IDs in ascending ASCII order. For example, with
+`{"web-auth":600,"loader":12000}`, bucket 1 is the loader and bucket 2 is
+web-auth. Recheck the numbering when the configured set changes. Raw client
+IDs never enter these metrics.
 
 `fortemi.route.class` values: `public`, `public_inline_proof`,
 `authenticated_read`, `authenticated_write`, `admin_operator`,

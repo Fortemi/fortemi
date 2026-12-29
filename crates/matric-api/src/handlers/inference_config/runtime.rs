@@ -22,7 +22,7 @@ pub(in crate::handlers) async fn prepare_ollama_update(
     merged: &mut Value,
     partial: &PartialOllamaConfig,
     validate: bool,
-) -> Result<OllamaBackend, Response> {
+) -> Result<OllamaBackend, Box<Response>> {
     let entry = merged
         .as_object_mut()
         .expect("json object")
@@ -119,7 +119,8 @@ pub(in crate::handlers) async fn prepare_ollama_update(
             capability: "Ollama inference configuration",
             detail: detail.to_string(),
         }
-        .into_response());
+        .into_response()
+        .into());
     }
     Ok(backend)
 }

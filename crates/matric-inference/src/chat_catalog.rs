@@ -131,6 +131,19 @@ pub struct CatalogSnapshot {
     pub stale: bool,
 }
 
+impl CatalogSnapshot {
+    /// Keep the context report paired with its freshness at lookup time.
+    pub fn context_for(
+        &self,
+        model: &str,
+    ) -> Option<(crate::chat_context::ProviderContextReport, bool)> {
+        self.models
+            .iter()
+            .find(|entry| entry.id == model)
+            .map(|entry| (entry.context, self.stale))
+    }
+}
+
 impl std::fmt::Debug for CatalogSnapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CatalogSnapshot")
@@ -259,12 +272,11 @@ impl ProviderModelCatalog {
                 let slots = self.slots.lock().ok()?;
                 let slot = slots.get(key)?;
                 let value = slot.value.as_ref()?;
-                (Instant::now().duration_since(value.fetched_at) < self.config.max_stale).then(
-                    || CatalogSnapshot {
-                        models: value.models.clone(),
-                        stale: false,
-                    },
-                )
+                let age = value.fetched_at.elapsed();
+                (age < self.config.max_stale).then(|| CatalogSnapshot {
+                    models: value.models.clone(),
+                    stale: age >= self.config.fresh_ttl,
+                })
             }
         }
     }
@@ -504,6 +516,55 @@ mod tests {
             CatalogKey::new("openai", "http://x/v1", Some("sk-secret"))
         );
         assert!(!shown.contains("sk-secret") && !shown.contains("x/v1"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn context_limit_recovers_after_failed_refresh() {
+        let cache = ProviderModelCatalog::new(cfg());
+        let f = scripted(
+            Arc::new(AtomicUsize::new(0)),
+            Duration::ZERO,
+            vec![
+                Some(vec![entry("a", 8192)]),
+                None,
+                Some(vec![entry("a", 4096)]),
+            ],
+        );
+        let k = key();
+        let read = || async {
+            cache
+                .lookup(&k, f.clone())
+                .await
+                .unwrap()
+                .context_for("a")
+                .unwrap()
+        };
+        assert_eq!(read().await, (ProviderContextReport::runtime(8192), false));
+        tokio::time::advance(cfg().fresh_ttl).await;
+        assert!(read().await.1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(read().await, (ProviderContextReport::runtime(8192), true));
+        tokio::time::advance(cfg().negative_ttl).await;
+        assert!(read().await.1);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(read().await, (ProviderContextReport::runtime(4096), false));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_waiter_reports_stale_at_fresh_ttl() {
+        let cache = ProviderModelCatalog::new(cfg());
+        let k = key();
+        let waiter = cache.lookup(
+            &k,
+            Arc::new(|| Box::pin(async { Some(vec![entry("a", 10)]) })),
+        );
+        tokio::pin!(waiter);
+        assert!(futures::poll!(&mut waiter).is_pending());
+        // Run the refresh, but withhold the next poll of the notified waiter.
+        tokio::task::yield_now().await;
+        assert!(cache.slots.lock().unwrap()[&k].value.is_some());
+        tokio::time::advance(cfg().fresh_ttl).await;
+        assert!(waiter.await.unwrap().stale);
     }
 
     #[tokio::test]

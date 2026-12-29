@@ -1,4 +1,4 @@
-//! Convert the global requests-per-period configuration into a governor quota.
+//! Convert a process-local requests-per-period configuration into a governor quota.
 
 use std::num::NonZeroU32;
 use std::time::Duration;

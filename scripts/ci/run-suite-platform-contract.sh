@@ -8,6 +8,7 @@ ulimit -c 0
 export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
 
 ORCHESTRATOR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+node "$ORCHESTRATOR_ROOT/scripts/require-node.cjs"
 MANIFEST="${SUITE_PLATFORM_MANIFEST:-${ORCHESTRATOR_ROOT}/contracts/suite-conformance/platform-matrix.json}"
 OUTPUT_INPUT="${1:-${ORCHESTRATOR_ROOT}/target/suite-platform-contract}"
 if [[ "$OUTPUT_INPUT" == /* ]]; then
@@ -16,15 +17,17 @@ else
   OUTPUT_DIR="${PWD}/${OUTPUT_INPUT}"
 fi
 platform="$(uname -s)/$(uname -m)"
-if [[ "$platform" == Darwin/arm64 ]]; then
+if [[ "$platform" == Linux/* ]]; then
+  bash "$ORCHESTRATOR_ROOT/scripts/ci/check-suite-linux-prereqs.sh"
+elif [[ "$platform" == Darwin/arm64 ]]; then
+  export HOMEBREW_NO_AUTO_UPDATE=1
   bash "$ORCHESTRATOR_ROOT/scripts/ci/check-suite-macos-prereqs.sh"
 fi
 
-WORK_ROOT="${SUITE_PLATFORM_WORK_ROOT:-${ORCHESTRATOR_ROOT}/../suite-platform-work}"
+WORK_ROOT="${SUITE_PLATFORM_WORK_ROOT:-${TMPDIR:-/tmp}}"
 mkdir -p "$WORK_ROOT"
-WORK_DIR="$(mktemp -d "${WORK_ROOT}/run.XXXXXX")"
-mkdir -p "${WORK_DIR}/tmp"
-export TMPDIR="${WORK_DIR}/tmp"
+WORK_DIR="$(mktemp -d "${WORK_ROOT}/suite.XXXXXXXXXXXX")"
+OUTPUT_OWNED=0
 AUTHORITY_DIR="${WORK_DIR}/fortemi"
 REACT_DIR="${WORK_DIR}/fortemi-react"
 HOTM_DIR="${WORK_DIR}/hotm"
@@ -39,8 +42,9 @@ API_PID=""
 
 cleanup() {
   local status=$?
-  trap - EXIT INT TERM
-  if [[ "$status" -ne 0 ]]; then
+  trap - EXIT INT TERM HUP
+  set +e
+  if [[ "$status" -ne 0 && "$OUTPUT_OWNED" == 1 ]]; then
     mkdir -p "${OUTPUT_DIR}/diagnostics"
     for log in "${WORK_DIR}/authority-api.log" "${WORK_DIR}/authority-health.json"; do
       if [[ -f "$log" ]]; then
@@ -58,7 +62,7 @@ cleanup() {
     wait "$API_PID" >/dev/null 2>&1 || true
   fi
   if [[ -n "$DB_CONTAINER" ]]; then
-    docker rm -f "$DB_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$DB_CONTAINER" >/dev/null 2>&1 || true
   fi
   if [[ -n "$DB_IMAGE" ]]; then
     docker image rm -f "$DB_IMAGE" >/dev/null 2>&1 || true
@@ -72,7 +76,15 @@ cleanup() {
   fi
   exit "${status}"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir "$WORK_DIR/tmp"
+export TMPDIR="$WORK_DIR/tmp"
+export PLAYWRIGHT_BROWSERS_PATH="$WORK_DIR/browsers" npm_config_cache="$WORK_DIR/npm"
+export XDG_CACHE_HOME="$WORK_DIR/cache"
+unset CARGO_TARGET_DIR
 
 json_value() {
   python3 - "$MANIFEST" "$1" <<'PY'
@@ -168,14 +180,10 @@ provision_database() {
   fi
 
   local image port password ready fixture_context fixture_evidence fixture_image_id
-  command -v docker >/dev/null 2>&1 || {
-    echo "docker is required to provision the isolated suite database" >&2
-    exit 2
-  }
   docker info >/dev/null
-  image="fortemi-suite-testdb:${GITHUB_RUN_ID:-local-$$}"
-  DB_IMAGE="$image"
-  DB_CONTAINER="fortemi-suite-db-${GITHUB_RUN_ID:-$$}"
+  local scope
+  scope="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  image="fortemi-suite-testdb:$scope"
   port="$(find_port)"
   password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
 
@@ -188,15 +196,15 @@ provision_database() {
     "$ORCHESTRATOR_ROOT" "$fixture_context" > "$fixture_evidence"
   docker build -q -f "$fixture_context/build/Dockerfile.testdb" \
     -t "$image" "$fixture_context" >/dev/null
+  DB_IMAGE="$image"
   fixture_image_id="$(docker image inspect "$image" --format '{{.Id}}')"
   printf 'image_id=%s\n' "$fixture_image_id" >> "$fixture_evidence"
-  docker rm -f "$DB_CONTAINER" >/dev/null 2>&1 || true
-  docker run -d --name "$DB_CONTAINER" \
+  DB_CONTAINER="$(docker run -d --name "fortemi-suite-db-$scope" \
     -p "127.0.0.1:${port}:5432" \
     -e POSTGRES_USER=matric \
     -e "POSTGRES_PASSWORD=${password}" \
     -e POSTGRES_DB=matric_suite \
-    "$image" >/dev/null
+    "$image")"
 
   ready=false
   for _ in $(seq 1 60); do
@@ -250,7 +258,7 @@ provision_native_macos_database() {
     --username=matric --auth=trust --no-locale --encoding=UTF8 >/dev/null
   "$NATIVE_PG_BIN/pg_ctl" -D "$NATIVE_PG_DATA" \
     -l "${WORK_DIR}/postgres.log" \
-    -o "-h 127.0.0.1 -p ${NATIVE_PG_PORT} -c max_locks_per_transaction=256" \
+    -o "-k '' -h 127.0.0.1 -p ${NATIVE_PG_PORT} -c max_locks_per_transaction=256" \
     start >/dev/null
 
   ready=false
@@ -517,8 +525,9 @@ esac
 
 python3 "${ORCHESTRATOR_ROOT}/scripts/ci/verify-suite-platform-matrix.py" \
   --manifest "$MANIFEST" manifest
-rm -rf "$OUTPUT_DIR"
-mkdir -p "$OUTPUT_DIR"
+mkdir -p "$(dirname "$OUTPUT_DIR")"
+mkdir "$OUTPUT_DIR"
+OUTPUT_OWNED=1
 
 AUTHORITY_REPOSITORY="$(json_value authority.repository)"
 AUTHORITY_SCHEMA_COMMIT="$(json_value authority.schema_commit)"
@@ -677,24 +686,7 @@ reset_database
 (
   cd "$HOTM_DIR/ui"
   npm ci
-  if [[ "$PLATFORM_OS" == "linux" ]]; then
-    npx playwright install chromium --with-deps
-    run_root() {
-      if [[ "$(id -u)" == "0" ]]; then
-        "$@"
-      else
-        sudo "$@"
-      fi
-    }
-    run_root apt-get update
-    run_root apt-get install -y --no-install-recommends \
-      libwebkit2gtk-4.1-dev libgtk-3-dev \
-      libsoup-3.0-dev libjavascriptcoregtk-4.1-dev librsvg2-dev patchelf \
-      libayatana-appindicator3-dev \
-      build-essential pkg-config libssl-dev curl jq
-  else
-    npx playwright install chromium
-  fi
+  npx playwright install chromium
 )
 CI=true \
 HOTM_LIVE_EXPECT_CLEAN=1 \

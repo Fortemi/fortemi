@@ -20,6 +20,9 @@
 //! }
 //! ```
 
+mod ollama_details;
+use ollama_details::OllamaModelDetails;
+
 use crate::capabilities::{known_model_capabilities, Capability, ModelCapabilities, QualityTier};
 use crate::destination_policy::{DestinationSource, OutboundDestinationPolicy};
 use crate::hardware::{HardwareTier, OllamaSettings, SystemCapabilities};
@@ -40,6 +43,9 @@ pub struct DiscoveredModel {
     pub parameter_size: Option<String>,
     /// Quantization level (if known).
     pub quantization: Option<String>,
+    /// Positive context reported in optional Ollama tag details, for chat budgeting.
+    #[serde(skip)]
+    pub context_window: Option<usize>,
     /// Whether this model has known capabilities.
     pub has_known_capabilities: bool,
     /// Capabilities (if known).
@@ -477,6 +483,10 @@ impl ModelDiscovery {
                     .details
                     .as_ref()
                     .and_then(|d| d.quantization_level.clone()),
+                context_window: model
+                    .details
+                    .as_ref()
+                    .and_then(OllamaModelDetails::context_window),
                 has_known_capabilities: has_known_caps,
                 capabilities,
             };
@@ -794,29 +804,6 @@ impl fmt::Debug for OllamaModel {
     }
 }
 
-#[derive(Deserialize)]
-struct OllamaModelDetails {
-    family: Option<String>,
-    parameter_size: Option<String>,
-    quantization_level: Option<String>,
-}
-
-impl fmt::Debug for OllamaModelDetails {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OllamaModelDetails")
-            .field("family_len", &self.family.as_ref().map(String::len))
-            .field(
-                "parameter_size_len",
-                &self.parameter_size.as_ref().map(String::len),
-            )
-            .field(
-                "quantization_level_len",
-                &self.quantization_level.as_ref().map(String::len),
-            )
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -829,6 +816,7 @@ mod tests {
             family: None,
             parameter_size: None,
             quantization: None,
+            context_window: None,
             has_known_capabilities: true,
             capabilities: None,
         };
@@ -840,6 +828,7 @@ mod tests {
             family: Some("qwen2".to_string()),
             parameter_size: Some("14B".to_string()),
             quantization: None,
+            context_window: None,
             has_known_capabilities: true,
             capabilities: None,
         };
@@ -853,6 +842,7 @@ mod tests {
             family: None,
             parameter_size: None,
             quantization: None,
+            context_window: None,
             has_known_capabilities: caps.is_some(),
             capabilities: caps,
         }
@@ -903,6 +893,7 @@ mod tests {
             family: None,
             parameter_size: None,
             quantization: None,
+            context_window: None,
             has_known_capabilities: false,
             capabilities: None,
         };
@@ -914,6 +905,7 @@ mod tests {
             family: None,
             parameter_size: None,
             quantization: None,
+            context_window: None,
             has_known_capabilities: false,
             capabilities: None,
         };
@@ -1124,6 +1116,7 @@ mod tests {
             family: Some("family-secret".to_string()),
             parameter_size: Some("70B-private".to_string()),
             quantization: Some("q4-secret".to_string()),
+            context_window: None,
             has_known_capabilities: false,
             capabilities: None,
         };
@@ -1172,6 +1165,7 @@ mod tests {
                     family: Some("family-private".to_string()),
                     parameter_size: Some("secret-parameter".to_string()),
                     quantization_level: Some("secret-quant".to_string()),
+                    ..Default::default()
                 }),
             }],
         };

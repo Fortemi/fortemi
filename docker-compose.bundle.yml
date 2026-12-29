@@ -291,6 +291,9 @@ services:
       # ── Debug ──────────────────────────────────────────────────────────
       - DEBUG_SESSION_CONTEXT=${DEBUG_SESSION_CONTEXT:-}
       - RATE_LIMIT_ENABLED=${RATE_LIMIT_ENABLED:-false}
+      - RATE_LIMIT_REQUESTS
+      - RATE_LIMIT_PERIOD_SECS
+      - RATE_LIMIT_CLIENT_OVERRIDES
       - REQUIRE_AUTH=${REQUIRE_AUTH:-true}
       - FORTEMI_EXPOSURE_PROFILE=${FORTEMI_EXPOSURE_PROFILE:-local}
       # ADR-094: anonymous mode is opt-in only. To run a local single-user

@@ -148,12 +148,11 @@ impl OllamaDiscoveryCache {
                 let _ = tokio::time::timeout(wait, rx.wait_for(|done| *done)).await;
                 let slots = self.slots.lock().ok()?;
                 let value = slots.get(key)?.value.as_ref()?;
-                (Instant::now().duration_since(value.fetched_at) < self.config.max_stale).then(
-                    || DiscoverySnapshot {
-                        result: value.result.clone(),
-                        stale: false,
-                    },
-                )
+                let age = value.fetched_at.elapsed();
+                (age < self.config.max_stale).then(|| DiscoverySnapshot {
+                    result: value.result.clone(),
+                    stale: age >= self.config.fresh_ttl,
+                })
             }
         }
     }
@@ -300,6 +299,7 @@ mod tests {
             family: Some("testfam".to_string()),
             parameter_size: Some("7B".to_string()),
             quantization: Some("Q4_K_M".to_string()),
+            context_window: None,
             has_known_capabilities: false,
             capabilities: None,
         }
@@ -324,6 +324,24 @@ mod tests {
                 ok.then(|| result(1))
             })
         })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn delayed_waiter_reports_stale_at_fresh_ttl() {
+        let cache = OllamaDiscoveryCache::new(cfg());
+        let k = key();
+        let waiter = cache.lookup(
+            &k,
+            Arc::new(|| Box::pin(async { Some(result(1)) })),
+            cfg().cold_wait,
+        );
+        tokio::pin!(waiter);
+        assert!(futures::poll!(&mut waiter).is_pending());
+        // Run the refresh, but withhold the next poll of the notified waiter.
+        tokio::task::yield_now().await;
+        assert!(cache.slots.lock().unwrap()[&k].value.is_some());
+        tokio::time::advance(cfg().fresh_ttl).await;
+        assert!(waiter.await.unwrap().stale);
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
-use matric_inference::chat_ollama_cache::DiscoveryFetcher;
+use matric_inference::chat_ollama_cache::{DiscoveryFetcher, DiscoverySnapshot};
 use matric_inference::destination_policy::{DestinationPolicyError, DestinationSource};
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
@@ -210,9 +210,8 @@ pub struct ChatModelInfo {
     /// Context window in tokens. Always greater than 0 for `kind: "chat"`;
     /// 0 only for embedding models with no known window. Resolved in order:
     /// operator config, provider-reported runtime context, static registry,
-    /// provider-reported training maximum (an estimate), default. Only
-    /// `config` and `provider` are confirmed runtime values; see
-    /// `context_window_source`.
+    /// provider-reported training maximum (an estimate), default. Check
+    /// `context_window_source` and `context_window_stale` before budgeting.
     pub context_window: usize,
     /// Where `context_window` came from: `config` (operator override),
     /// `provider` (runtime context reported by the provider), `registry`
@@ -222,6 +221,8 @@ pub struct ChatModelInfo {
     /// budgeting), `default` (heuristic fallback, see
     /// `MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`) or `unknown`.
     pub context_window_source: String,
+    /// True when the selected provider limit or estimate is past its cache TTL.
+    pub context_window_stale: bool,
     /// Estimated available context after system prompt overhead (tokens).
     pub estimated_available_context: usize,
     /// Maximum output tokens the model can generate (0 if unknown).
@@ -459,20 +460,26 @@ pub async fn chat_handler(
 /// operation resolves (target, canonical slug, provider endpoint/key for
 /// metadata) comes from this snapshot, so a hot-swap mid-request cannot make the
 /// response describe a different configuration than the one that served it.
-struct ChatRuntimeSnapshot {
+pub(super) struct ChatRuntimeSnapshot {
     default_available: bool,
-    backend: Option<Arc<dyn GenerationBackend>>,
-    registry: Arc<ProviderRegistry>,
+    pub(super) backend: Option<Arc<dyn GenerationBackend>>,
+    pub(super) registry: Arc<ProviderRegistry>,
 }
 
 impl ChatRuntimeSnapshot {
-    fn capture(state: &AppState) -> Self {
+    pub(super) fn capture(state: &AppState) -> Self {
         let runtime = state.inference_runtime.read().unwrap();
         Self {
             default_available: runtime.default_available.unwrap_or(false),
             backend: runtime.generation_backend.clone(),
             registry: runtime.provider_registry.clone(),
         }
+    }
+
+    /// Both model lists prefer explicit capabilities, then the configured
+    /// generation alias. Only an unspecified role falls back to name matching.
+    pub(super) fn ollama_role(&self, model: &DiscoveredModel) -> ModelRole {
+        effective_ollama_role(model.role(), configured_role(self, "ollama", &model.name))
     }
 
     #[allow(clippy::result_large_err)]
@@ -505,6 +512,7 @@ struct ChatTarget {
     registry: Arc<ProviderRegistry>,
     /// The model's Ollama discovery entry, when discovery ran.
     discovered: Option<DiscoveredModel>,
+    discovery_stale: bool,
 }
 
 impl ChatTarget {
@@ -515,6 +523,7 @@ impl ChatTarget {
             model: self.discovered.as_ref().map_or(&self.model, |m| &m.name),
             role: self.role,
             discovered: self.discovered.as_ref(),
+            discovery_stale: self.discovery_stale,
         }
     }
 }
@@ -528,6 +537,7 @@ struct ModelSelection<'a> {
     role: ModelRole,
     /// Ollama discovery entry used to enrich unknown models.
     discovered: Option<&'a DiscoveredModel>,
+    discovery_stale: bool,
 }
 
 /// Role known from configuration alone: the default backend's model and a
@@ -580,6 +590,7 @@ async fn resolve_chat_target(
         let default_backend = runtime.ready_default_backend()?;
         let provider_id = registry.default_provider().to_owned();
         let model = default_backend.model_name().to_string();
+        // Operator-configured generation exception (docs/content/api.md).
         // No discovery here: the default model is never validated, and any
         // optional Ollama enrichment is applied by the synchronous handler from
         // the shared cache (see `enrich_default_target_from_cache`), never on the
@@ -591,6 +602,7 @@ async fn resolve_chat_target(
             model,
             role: ModelRole::Generation,
             discovered: None,
+            discovery_stale: false,
         });
     };
 
@@ -615,8 +627,13 @@ async fn resolve_chat_target(
         })
         .ok_or_else(chat_model_unavailable)?;
     let backend: Arc<dyn GenerationBackend> = if parsed.provider_id == "ollama" || !is_default {
-        Arc::from(approved_chat_backend(state, registry, provider, &parsed.model).await?)
+        let backend = approved_chat_backend(state, registry, provider, &parsed.model)
+            .await
+            .map_err(|response| *response)?;
+        Arc::from(backend)
     } else {
+        // Operator-configured generation exception (docs/content/api.md):
+        // the slug selects a registered provider and model, never the URL.
         Arc::from(
             registry
                 .resolve_generation_parsed(&parsed)
@@ -638,6 +655,7 @@ async fn resolve_chat_target(
         model: parsed.model,
         role,
         discovered,
+        discovery_stale: false,
     })
 }
 
@@ -654,7 +672,7 @@ async fn approved_chat_backend(
     registry: &ProviderRegistry,
     provider: &ProviderConfig,
     model: &str,
-) -> Result<Box<dyn GenerationBackend>, Response> {
+) -> Result<Box<dyn GenerationBackend>, Box<Response>> {
     let approved = tokio::time::timeout(
         DISCOVERY_TIMEOUT,
         state.inference_destination_policy.authorize(
@@ -674,7 +692,7 @@ async fn approved_chat_backend(
         .map_err(|_| chat_provider_unreachable())?;
     registry
         .resolve_generation_inline_approved(&provider.id, None, approved.base_url(), model, client)
-        .map_err(|_| chat_model_unavailable())
+        .map_err(|_| Box::new(chat_model_unavailable()))
 }
 
 /// Validate that `model` (the parsed bare name, never the qualified slug) is
@@ -765,6 +783,7 @@ fn build_model_info(
         kind,
         context_window: ctx.tokens,
         context_window_source: ctx.source.as_str().to_string(),
+        context_window_stale: false,
         estimated_available_context: ctx.tokens.saturating_sub(SYSTEM_PROMPT_OVERHEAD_TOKENS),
         max_output_tokens,
         supports_thinking,
@@ -1428,12 +1447,13 @@ impl std::fmt::Debug for ListChatModelsResponse {
 ///
 /// `context_window` is resolved from operator config
 /// (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported runtime context from the
-/// provider's `/models` response (fetched best-effort through the outbound
+/// provider's `/models` response or Ollama `/api/tags` details (fetched through the outbound
 /// destination policy and cached), then the model profile registry, then an
 /// estimate from a provider-reported training maximum, then a heuristic default
 /// (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
-/// `context_window_source` says how trustworthy it is. Metadata failure never
-/// fails the request: the entry is listed from the lower tiers.
+/// `context_window_source` identifies the tier. On refresh failure a cached
+/// provider limit carries `context_window_stale: true` until the maximum
+/// cache age, after which resolution falls back to lower tiers.
 #[utoipa::path(
     get,
     path = "/api/v1/chat/models",
@@ -1508,6 +1528,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                     model,
                     role: ModelRole::Generation,
                     discovered: None,
+                    discovery_stale: false,
                 },
             )
             .await
@@ -1519,11 +1540,9 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
     let mut default_slug = provider_registry.chat_slug(default_provider, &default_model);
 
     if let Some(discovered) = discovered.as_ref() {
-        for m in &discovered.models {
-            // Effective role first (configured-generation knowledge for the
-            // matching alias, explicit embedding capability, then the name
-            // heuristic), then the same role drives filtering and metadata.
-            let role = effective_ollama_role(m.role(), configured_role(runtime, "ollama", &m.name));
+        for m in &discovered.result.models {
+            // Use the same role for filtering and metadata.
+            let role = runtime.ollama_role(m);
             let key = ollama_model_key(&m.name);
             if is_embedding_only(role, &m.name) || !seen.insert(("ollama", key)) {
                 continue;
@@ -1537,6 +1556,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                     model: &m.name,
                     role,
                     discovered: Some(m),
+                    discovery_stale: discovered.stale,
                 },
             )
             .await;
@@ -1666,13 +1686,12 @@ async fn ollama_catalog_cached(
     state: &AppState,
     registry: &ProviderRegistry,
     wait: Duration,
-) -> Option<Arc<matric_inference::discovery::DiscoveryResult>> {
+) -> Option<DiscoverySnapshot> {
     let (key, fetcher) = ollama_cache_handle(state, registry);
     state
         .ollama_discovery_cache
         .lookup(&key, fetcher, wait)
         .await
-        .map(|snapshot| snapshot.result)
 }
 
 /// Fill the default Ollama target's discovery entry from the shared cache.
@@ -1688,17 +1707,15 @@ fn enrich_default_target_from_cache(
         return;
     }
     let (key, fetcher) = ollama_cache_handle(state, registry);
-    target.discovered = state
-        .ollama_discovery_cache
-        .peek(&key, fetcher)
-        .and_then(|snapshot| {
-            snapshot
-                .result
-                .models
-                .iter()
-                .find(|m| ollama_model_key(&m.name) == ollama_model_key(&target.model))
-                .cloned()
-        });
+    if let Some(snapshot) = state.ollama_discovery_cache.peek(&key, fetcher) {
+        target.discovered = snapshot
+            .result
+            .models
+            .iter()
+            .find(|m| ollama_model_key(&m.name) == ollama_model_key(&target.model))
+            .cloned();
+        target.discovery_stale = snapshot.stale;
+    }
 }
 
 /// Provider-reported context for `model`, via the shared catalog.
@@ -1706,16 +1723,16 @@ fn enrich_default_target_from_cache(
 /// Skipped (default report) when an operator override already decides the
 /// window. Each catalog refresh re-authorizes the captured provider's
 /// registered destination through `state.inference_destination_policy` and uses
-/// a policy-approved client; any failure yields the default report so the
-/// resolver falls through to the registry and default tiers.
+/// a policy-approved client. The flag marks stale reports retained during
+/// refresh or failure. Without usable metadata the resolver uses lower tiers.
 async fn provider_reported_context(
     state: &AppState,
     config: &ContextWindowConfig,
     provider: &ProviderConfig,
     model: &str,
-) -> ProviderContextReport {
+) -> (ProviderContextReport, bool) {
     if config.override_for(&provider.id, model).is_some() {
-        return ProviderContextReport::default();
+        return (ProviderContextReport::default(), false);
     }
     let key = CatalogKey::new(
         &provider.id,
@@ -1732,13 +1749,7 @@ async fn provider_reported_context(
         .chat_model_catalog
         .lookup(&key, fetcher)
         .await
-        .and_then(|snapshot| {
-            snapshot
-                .models
-                .iter()
-                .find(|entry| entry.id == model)
-                .map(|entry| entry.context)
-        })
+        .and_then(|snapshot| snapshot.context_for(model))
         .unwrap_or_default()
 }
 
@@ -1758,14 +1769,19 @@ async fn resolved_model_info(
     let slug = selection
         .registry
         .chat_slug(selection.provider_id, selection.model);
-    let reported = if selection.provider_id == "ollama" {
-        ProviderContextReport::default()
+    let (reported, stale) = if selection.provider_id == "ollama" {
+        let reported = selection
+            .discovered
+            .and_then(|m| m.context_window)
+            .map(ProviderContextReport::runtime)
+            .unwrap_or_default();
+        (reported, selection.discovery_stale)
     } else {
         match selection.registry.get_provider(selection.provider_id) {
             Some(provider) => {
                 provider_reported_context(state, config, provider, selection.model).await
             }
-            None => ProviderContextReport::default(),
+            None => (ProviderContextReport::default(), false),
         }
     };
     let mut info = build_model_info(
@@ -1777,6 +1793,11 @@ async fn resolved_model_info(
         reported,
         selection.role,
     );
+    info.context_window_stale = stale
+        && matches!(
+            info.context_window_source.as_str(),
+            "provider" | "provider_training_estimate"
+        );
     if selection.provider_id == "ollama" {
         // For models not in the profile registry, fill in what we can from Ollama discovery
         if let Some(found) = selection.discovered {
@@ -2258,6 +2279,7 @@ mod tests {
                 model: "qwen3:8b".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 40960,
                 estimated_available_context: 40760,
                 max_output_tokens: 4096,
@@ -2315,6 +2337,7 @@ mod tests {
                 model: "tenant/private-chat-model-secret".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 40960,
                 estimated_available_context: 40760,
                 max_output_tokens: 4096,
@@ -2370,6 +2393,7 @@ mod tests {
                     model: "tenant/private-chat-model-secret".to_string(),
                     kind: ChatModelKind::Chat,
                     context_window_source: "registry".to_string(),
+                    context_window_stale: false,
                     context_window: 40960,
                     estimated_available_context: 40760,
                     max_output_tokens: 4096,
@@ -2383,6 +2407,7 @@ mod tests {
                     model: "tenant/secondary-secret-model".to_string(),
                     kind: ChatModelKind::Chat,
                     context_window_source: "registry".to_string(),
+                    context_window_stale: false,
                     context_window: 8192,
                     estimated_available_context: 7992,
                     max_output_tokens: 2048,
@@ -2615,6 +2640,7 @@ mod tests {
                 model: "test:latest".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 4096,
                 estimated_available_context: 3896,
                 max_output_tokens: 2048,
@@ -2675,6 +2701,7 @@ mod tests {
                 model: "test:latest".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -2703,6 +2730,7 @@ mod tests {
                 model: "test:latest".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -2732,6 +2760,7 @@ mod tests {
                 model: "test:latest".to_string(),
                 kind: ChatModelKind::Chat,
                 context_window_source: "registry".to_string(),
+                context_window_stale: false,
                 context_window: 0,
                 estimated_available_context: 0,
                 max_output_tokens: 0,
@@ -2761,6 +2790,7 @@ mod tests {
             model: "unknown:latest".to_string(),
             kind: ChatModelKind::Chat,
             context_window_source: "registry".to_string(),
+            context_window_stale: false,
             context_window: 0,
             estimated_available_context: 0,
             max_output_tokens: 0,
@@ -2786,6 +2816,7 @@ mod tests {
             model: "qwen3:8b".to_string(),
             kind: ChatModelKind::Chat,
             context_window_source: "registry".to_string(),
+            context_window_stale: false,
             context_window: 40960,
             estimated_available_context: 40760,
             max_output_tokens: 4096,

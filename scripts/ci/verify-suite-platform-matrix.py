@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from suite_aggregate import add_aggregate_parser, classify, write_summary
+
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MANIFEST = ROOT / "contracts/suite-conformance/platform-matrix.json"
@@ -642,6 +644,7 @@ def validate_platform_receipt(
     expected_keys = {
         "schema_version",
         "matrix_id",
+        "source_sha",
         "issue",
         "status",
         "platform",
@@ -651,8 +654,9 @@ def validate_platform_receipt(
         "claims",
     }
     exact_keys(receipt, expected_keys, "platform receipt")
-    if receipt["schema_version"] != 1:
-        raise VerificationError("platform receipt schema_version must be 1")
+    require_commit(receipt["source_sha"], "platform source_sha")
+    if receipt["schema_version"] != 2:
+        raise VerificationError("platform receipt schema_version must be 2")
     if receipt["matrix_id"] != manifest["matrix_id"]:
         raise VerificationError("platform receipt matrix_id drift")
     if receipt["issue"] != manifest["issue"]:
@@ -686,7 +690,7 @@ def validate_platform_receipt(
 
     gates = receipt["required_gates"]
     expected_gates = {gate: True for gate in manifest["required_gates"]}
-    if gates != expected_gates:
+    if gates != expected_gates or any(value is not True for value in gates.values()):
         raise VerificationError("platform required gate coverage mismatch")
 
     children = receipt["child_receipts"]
@@ -723,7 +727,8 @@ def write_platform_receipt(args: argparse.Namespace, manifest: dict[str, Any]) -
     validate_hotm_receipt(load_json(args.hotm_receipt), manifest, args.platform_id)
 
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "source_sha": git_value(ROOT, "rev-parse", "HEAD"),
         "matrix_id": manifest["matrix_id"],
         "issue": manifest["issue"],
         "status": "passed",
@@ -746,49 +751,39 @@ def write_platform_receipt(args: argparse.Namespace, manifest: dict[str, Any]) -
 
 
 def aggregate_receipts(
-    receipt_paths: list[Path], manifest: dict[str, Any], output: Path
+    receipt_paths: list[Path], manifest: dict[str, Any], output: Path,
+    *, artifact_root=None, job_results=None, hotm_result="success",
 ) -> None:
-    if len(receipt_paths) != len(manifest["required_platforms"]):
-        raise VerificationError("one receipt per required platform is required")
-    receipts: dict[str, str] = {}
-    for path in receipt_paths:
-        receipt = load_json(path)
-        platform_id, canonical_sha256 = validate_platform_receipt(receipt, manifest)
-        child_files = {
-            "authority": "authority-receipt.json",
-            "fortemi_react": "react-receipt.json",
-            "hotm": "hotm-receipt.json",
-        }
-        for name, filename in child_files.items():
-            child_path = path.parent / filename
-            if not child_path.is_file():
-                raise VerificationError(
-                    f"aggregate child evidence is missing for {platform_id}: {filename}"
-                )
-            if sha256_file(child_path) != receipt["child_receipts"][name]:
-                raise VerificationError(
-                    f"aggregate child evidence digest drift for {platform_id}: {name}"
-                )
-        if platform_id in receipts:
-            raise VerificationError(f"duplicate platform receipt: {platform_id}")
-        receipts[platform_id] = canonical_sha256
-    expected = {item["id"] for item in manifest["required_platforms"]}
-    if set(receipts) != expected:
-        raise VerificationError(
-            f"platform receipt set mismatch: expected {sorted(expected)}, got {sorted(receipts)}"
-        )
+    source = git_value(ROOT, "rev-parse", "HEAD")
 
-    aggregate = {
-        "schema_version": 1,
-        "matrix_id": manifest["matrix_id"],
-        "issue": manifest["issue"],
-        "status": "passed",
-        "identity": manifest_participant_commits(manifest),
-        "platform_receipts": dict(sorted(receipts.items())),
-        "claims": manifest["claim_boundary"],
-    }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(aggregate, indent=2) + "\n", encoding="utf-8")
+    def verify(path, receipt):
+        platform_id, digest = validate_platform_receipt(receipt, manifest)
+        if receipt["source_sha"] != source:
+            raise VerificationError("orchestrator source drift")
+        children = {}
+        for name, stem in (("authority", "authority"), ("fortemi_react", "react"), ("hotm", "hotm")):
+            child = path.with_name(f"{stem}-receipt.json")
+            if sha256_file(child) != receipt["child_receipts"][name]:
+                raise VerificationError(f"child evidence digest drift: {name}")
+            children[name] = load_json(child)
+        validate_authority_receipt(children["authority"], manifest)
+        if children["authority"]["platform"] != receipt["platform"]:
+            raise VerificationError("authority platform drift")
+        validate_react_receipt(children["fortemi_react"], manifest, platform_id)
+        validate_hotm_receipt(children["hotm"], manifest, platform_id)
+        return digest
+
+    expected = {item["id"] for item in manifest["required_platforms"]}
+    cells, receipts, errors = classify(
+        receipt_paths, expected, verify, job_results or {}, artifact_root
+    )
+    if hotm_result != "success":
+        errors.append(f"HotM matrix: {hotm_result}")
+    passed = not errors and set(receipts) == expected
+    write_summary(output, manifest, source, manifest_participant_commits(manifest),
+                  cells, receipts, passed)
+    if not passed:
+        raise VerificationError(f"NO-GO {cells}: " + "; ".join(errors))
 
 
 def parse_args() -> argparse.Namespace:
@@ -828,11 +823,7 @@ def parse_args() -> argparse.Namespace:
     platform.add_argument("--hotm-receipt", type=Path, required=True)
     platform.add_argument("--output", type=Path, required=True)
 
-    aggregate = subparsers.add_parser("aggregate")
-    aggregate.add_argument(
-        "--platform-receipt", type=Path, action="append", required=True
-    )
-    aggregate.add_argument("--output", type=Path, required=True)
+    add_aggregate_parser(subparsers)
     return parser.parse_args()
 
 
@@ -848,7 +839,12 @@ def main() -> int:
         elif args.command == "platform":
             write_platform_receipt(args, manifest)
         elif args.command == "aggregate":
-            aggregate_receipts(args.platform_receipt, manifest, args.output)
+            jobs = {item["id"]: vars(args)[item["id"]] for item in manifest["required_platforms"]}
+            aggregate_receipts(
+                args.platform_receipt, manifest, args.output,
+                artifact_root=args.artifact_root, hotm_result=args.hotm_result,
+                job_results={k: v for k, v in jobs.items() if v is not None},
+            )
         else:
             raise AssertionError(args.command)
     except VerificationError as error:

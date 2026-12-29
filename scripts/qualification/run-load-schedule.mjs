@@ -1,3 +1,4 @@
+import '../require-node.cjs';
 import { performance } from 'node:perf_hooks';
 import { LOAD_OPERATIONS } from './load-request-summary.mjs';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));

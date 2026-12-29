@@ -41,21 +41,37 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-29 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
+
+## Synthetic assurance
+
+- [~] #1356 — [Offline evidence rehearsal](../../docs/ops/synthetic-assurance.md) and reconciliation matrix added. Independent controls and authorized live deployment readback remain open.
 
 ## CI recovery for dependency reviews (#1367)
 
 - [x] Reconcile both checks for December 28 and 29, 2026, for #1364 and #1365.
   The cited `working/audit-remediation-20261204/ROADMAP.md` is absent from
   `origin/main` at `a2cb87bc4028`. This section records the recovery plan.
-- [!] Recovery remains blocked on the reviews and feed decisions below.
+- [x] #1365 replaced the Docker feed with four authenticated amd64/arm64
+  package locks. The local amd64 builder and package inventory passed.
+- [x] #1383 reviewed eleven image pins and both sidecar locks on 2026-12-29.
+  Both builds now install SHA-256-locked PostGIS artifacts. The PGDG archive
+  exception is retired. See `docs/content/container-dependency-trust.md` for
+  evidence and urgent security follow-up.
+- [x] #1364 verified the Keycloak 26.8.2 digest and passed setup and all
+  21 reference-realm cases on linux/amd64. The trust document records the
+  exact command and case list.
+- [~] Both verifiers returned zero errors on 2026-12-29. After merging #1390
+  into the local #1391 branch, all 41 dependency and sidecar tests and
+  18 bundle exposure tests passed along with the local Compose checks.
+  Independent review, delivery and hosted CI remain open.
 
 Run both checks in the **Check Docker bundle exposure policy** step of
 `.gitea/workflows/ci-builder.yaml` independently. The first failure can hide
 the second. Running each verifier with its own `today` set to the indicated
-date gave the following results against the unchanged manifests.
+date gave the following baseline at `a2cb87bc4028`, before #1365.
 
 | Date | `verify-third-party-dependencies.py` | `verify-python-sidecar-locks.py` |
 | --- | --- | --- |
@@ -63,16 +79,16 @@ date gave the following results against the unchanged manifests.
 | 2026-12-29 | Exit 1, 12 stale images, one stale feed review and two expired feed exceptions | Exit 1, two stale locks |
 
 The last valid day is inclusive for both review cadence and exception expiry.
-Indices below refer to `docker/third-party-dependencies.json` and, for
+Baseline indices refer to `docker/third-party-dependencies.json` and, for
 `locks`, `docker/python-sidecar-locks.json`.
 
 | Last valid day | First failing day | Records | Required action |
 | --- | --- | --- | --- |
-| 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Review the image last checked 2026-11-13 (30 days). |
-| 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Resolve the expired exception (#1237). The separate 90-day review from 2026-11-22 remains current through 2027-02-20. |
-| 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Review all eleven image pins. |
-| 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Review the feed and separately resolve its expired exception (#1345, planned exit #1344). |
-| 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Review both sidecar dependency graphs and lock hashes. |
+| 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Reviewed 26.8.2 under #1364 on 2026-12-29 (30 days). |
+| 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Retired under #1365. The new artifact lock has a 90-day review cadence. |
+| 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Reviewed under #1383. |
+| 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Retired under #1383. The coordinated upgrade remains under #1344. |
+| 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Reviewed both graphs and lock hashes under #1383. |
 
 All reviews due December 28 were last recorded on 2026-11-28 with a 30-day
 cadence. The eleven image IDs in manifest order are
@@ -83,11 +99,9 @@ and `llamacpp-server`.
 
 **Recovery steps**
 
-1. Address both existing failures and the entire December 28 cohort together.
+1. Review all 12 image pins and both sidecar locks again by 2027-01-28.
    Record evidence for each completed review before changing review dates.
-2. Have Fortemi CI maintainers resolve the Docker feed and Fortemi maintainers
-   resolve PGDG. Retire or replace each exception where possible. Joe must
-   explicitly approve any residual risk or extension for each feed, with
+2. Both feed exceptions are retired. Joe must explicitly approve any new exception with
    rationale, owner and new expiry. A review does not renew an exception.
 3. Before declaring recovery, require both commands to exit zero on the
    actual CI date and rerun the workflow step. A December 28 sidecar pass
@@ -454,6 +468,7 @@ Detailed evidence and cleanup recommendations: `.aiwg/planning/issue-roadmap-aud
 
 **Gating:** none — start here. Most other phases consume these.
 
+- [~] **#1314** External embedding imports now validate complete uploads, fence writers by PostgreSQL session and attempt, and checkpoint each page with its effects. [Recovery instructions](../../docs/operations/embedding-import-recovery.md) cover exact resubmission and legacy reconciliation. Local verification only. Delivery and release qualification remain open.
 - [~] **#1081** full-fidelity suite portability and schema-parity claim gate. The exact `2.0.0/full-v1` authority-to-React/core-to-HotM matrix passes on Linux x86_64, Linux arm64, and macOS arm64, but unqualified portability/parity/complete-backup claims remain `NO-GO` pending the independent final audit. Windows is explicitly deferred in #1096.
 - [~] **#1090 → #1091** cross-repository source identity then typed retrieval. `fortemi-react v2026.8.0` ships the #404 source-upsert and #405 typed-retrieval consumers at `4c335a86804dcf5f306218459ccccd8137ceafda`; remaining work is the Fortemi authority implementation/revision plus shared server/PGlite/RecordStore/provider fixtures, hashes, and receipts. #1091 remains sequenced after #1090.
 - [~] **#1092** previewable graph purge and content-free deletion receipts. `fortemi-react v2026.8.0` ships the #406 PGlite/RecordStore consumer; remaining work is the authority-owned #1092/#900/#719 contract, server/shared conformance, crash/resume, and restore-time re-erasure evidence. Preserve ADR-102 validation and claim boundaries.
@@ -959,6 +974,7 @@ Detailed evidence and cleanup recommendations: `.aiwg/planning/issue-roadmap-aud
 **Gating:** Phase 0 contracts (partial — error shape, config validation). **Parallel to Phase 2.**
 Single-user desktop product; no multi-tenancy or advanced OAuth.
 
+- [~] **#1347** Chat model discovery uses optional Ollama tag limits and preserves a positive fallback for unregistered generation models. Local HTTP regressions pass for llama.cpp and OpenAI. Delivery remains pending.
 - [x] **#1098** embedding-job timeout/panic/recovery correction is closed on engineering, release and forwarded customer confirmation; remaining field-window/sign-off work belongs to #1041.
 - [~] **#1041** complete February-to-current upgrade hypercare. The 102,000-note seeded upgrade and backup restore passed; published 2026.9.6 Gitea bundle startup/recovery checks also passed. GHCR/native delivery, field-report reconciliation, the observation window and explicit sign-off remain open. See the [Lane A delivery ledger](lane-a-delivery-2026-09.md).
 - [ ] **#884** finish ADR-094 sidecar AuthContext + middleware coverage; basic MCP any-client on the user's own data via local/API-key auth.
@@ -983,6 +999,8 @@ Single-user desktop product; no multi-tenancy or advanced OAuth.
 - [ ] **Advanced OAuth** (decided 2026-06-23): #1003 capabilities/profile source-of-truth → #943 (P0) consent/redirect → #972/#944 CIMD-first + gated DCR → #941 PKCE/S256 + client-auth → #917 resource/audience (API+MCP) → #924 scope cleanup → #1005 same-client introspection/revocation.
 - [ ] **KMS** #897 (P0) AWS launch contract + #910; #911 moved to Enterprise KMS #1; OpenBao is an active on-prem launch dependency, GCP is follow-on. **PKE** #947/#948.
 - [ ] **Privacy/DSAR** #900 / #969 / #892 / #961 (retention); **inbound connectors** #988 / #920 / #968; **realtime/Twilio** #952 / #981 / #986 / #951 / #953.
+- [~] **#1336 / #1337 Commercial delivery** — [Proposed ADR, Marketplace package and private delivery runbook](../../docs/commercial-delivery/README.md). Offline fixture only. Suite qualification, license integration, owner approvals and publication remain open.
+- [~] **#1358 Synthetic DFIR custody rehearsal** — [Local evidence record](../../docs/ops/dfir-custody-rehearsal.md) covers scoped PostgreSQL export and offline replay. Independent custody and deployment-specific controls remain open.
 
 ## Phase 3 — Universal Model Gateway / Bridge  (milestones #60 foundation, #61 expansion)
 
@@ -1078,8 +1096,24 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1341 added independent process-local quotas for verified OIDC and OAuth clients, with a shared default, caller-specific headers and OpenTelemetry gauges. The hosted Redis gate remains unchanged.
+- 2026-12-29 — #1336 / #1337 documented delivery options and approval gates. The package check validates four hosted Core workloads and rejects nine invalid fixtures. No release or launch authorization.
+- 2026-12-29 — #1347 passed 105 chat tests, including API coverage for `fortemi-chat`, `gpt-6.1-sol`, embedding exclusion and stale Ollama context limits.
+- 2026-12-29 — #1356 added synthetic manifest replay and a fail-closed readiness gate. Seven offline tests passed.
+
+- 2026-12-29 — #1405 refreshed the stale OpenAPI checksum. The local API export matched the published YAML byte for byte and passed receipt verification. Hosted CI remains pending.
+- 2026-12-29 — #1351 raises AL-PERF01 to 20 samples, logs percentile breaches and host pressure, and retains receipts on failure. All 24 verifier tests passed locally. Hosted validation remains open.
+- 2026-12-29 — #1314 passed disposable PostgreSQL and HTTP tests for truncated uploads, client reset, worker deadline, process restart, stale ownership, lost commit replies and failed settlement. Legacy #1313 decoding remains strict.
+
+- [~] 2026-12-29 — #1355 added read-only suite preflights, run-owned Mutsu fixtures and exact-source aggregate checks on the feature branch. The three live 2.0.0/full-v1 cells and independent audit remain pending. v2026.11.3 remains NO-GO.
+
+- 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
+
+- 2026-12-29 — #1383 resolved 15 dependency review failures and verified PostGIS 3.6.4 on PostgreSQL 18.4 in the amd64 test database.
 
 - 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
+
+- 2026-12-28 — #1365 retired the Docker APT exception. Signed Bookworm indexes and all four packages verified. The amd64 image passed locally. Native arm64 and hosted CI remain pending.
 
 - 2026-12-28 — #1367 reconciled both CI checks through December 29. Reviews and exception decisions remain open.
 
@@ -1810,3 +1844,14 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
   to their original provider, and Ollama accepts an omitted `:latest` tag
   while keeping other tags exact. All 84 provider and discovery tests and
   94 chat tests passed. Delivery remains local.
+
+- [x] 2026-12-29 — #1352 upgraded `matric-crypto` to `x25519-dalek` 3.0.0
+  and `curve25519-dalek` 5.1.1 locally. The workspace passed audit and deny
+  without the RUSTSEC-2026-0620 exception. All 201 crypto and 42 targeted
+  API tests passed, including a stored Dalek 2 fixture. Both CLI versions
+  decrypted each other's output. The separate auth consumer's deny check
+  still rejects yanked Serde 1.0.229 packages.
+- 2026-12-29 — #1358 passed 14 local tests and replayed eight synthetic
+  events from an extracted archive. Tenant denial, grant revocation, write
+  recovery and unchanged audit rows verified. No production acquisition or
+  external retention claim.

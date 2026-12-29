@@ -1,4 +1,7 @@
+mod expiry;
+
 use super::*;
+use expiry::assert_stream_expires;
 use futures::StreamExt;
 use tower::ServiceExt;
 
@@ -114,17 +117,24 @@ fn emit(bus: &EventBus, memory: Option<&str>, tenant: Option<Uuid>, note_id: Uui
 pub(super) async fn next_frame(
     stream: &mut (impl futures::Stream<Item = Result<Bytes, axum::Error>> + Unpin),
 ) -> serde_json::Value {
+    let started = std::time::Instant::now();
+    let elapsed_ms = || started.elapsed().as_millis();
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
         .await
-        .expect("SSE frame timeout")
-        .unwrap()
-        .unwrap();
-    let text = std::str::from_utf8(&bytes).unwrap();
+        .unwrap_or_else(|_| panic!("timed out waiting for SSE frame after {}ms", elapsed_ms()))
+        .unwrap_or_else(|| {
+            panic!(
+                "SSE stream ended before expected frame after {}ms",
+                elapsed_ms()
+            )
+        })
+        .unwrap_or_else(|err| panic!("SSE frame read failed after {}ms: {err}", elapsed_ms()));
+    let text = std::str::from_utf8(&bytes).expect("SSE frame must be UTF-8");
     let data = text
         .lines()
         .find_map(|line| line.strip_prefix("data: "))
         .expect("SSE data frame");
-    serde_json::from_str(data).unwrap()
+    serde_json::from_str(data).expect("SSE data must be JSON")
 }
 
 #[tokio::test]
@@ -716,31 +726,6 @@ async fn middleware_admits_human_read_and_mcp_but_refuses_machine_read() {
     remove_archive_fixture(&state, &selected).await;
 }
 
-async fn assert_stream_expires(
-    state: &AppState,
-    response: Response,
-    selected: &(String, String),
-    expiry: DateTime<Utc>,
-    tenant: Option<Uuid>,
-) {
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut stream = response.into_body().into_data_stream();
-    emit(&state.event_bus, Some(&selected.0), tenant, Uuid::new_v4());
-    assert_eq!(next_frame(&mut stream).await["archive_schema"], selected.1);
-    tokio::time::sleep(
-        (expiry - Utc::now()).to_std().unwrap_or_default() + std::time::Duration::from_millis(20),
-    )
-    .await;
-    emit(&state.event_bus, Some(&selected.0), tenant, Uuid::new_v4());
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
-            .await
-            .unwrap()
-            .is_none(),
-        "delivery must stop at the validated credential expiry"
-    );
-}
-
 #[tokio::test]
 async fn local_oauth_and_expiring_api_key_delivery_stops_at_validated_expiry() {
     let mut state = state().await;
@@ -835,12 +820,14 @@ fn set_oidc_client(state: &mut AppState, tenant: Uuid, scopes: &str, client: &st
 #[cfg(feature = "hosted-auth")]
 #[tokio::test]
 async fn oidc_and_pat_delivery_stops_at_validated_expiry() {
+    // Allow for authentication and archive lookup on a busy runner.
+    let lifetime = chrono::Duration::seconds(5);
     let (mut state, tenant) = oidc_state("read").await;
     let selected = archive(&state).await;
     let mut context = identity("read", Some(tenant), true)
         .canonical_context
         .unwrap();
-    context.expires_at = Utc::now() + chrono::Duration::seconds(1);
+    context.expires_at = Utc::now() + lifetime;
     let expiry = context.expires_at;
     state.hosted_auth = Some(Arc::new(OidcFixture(context)));
     let response = middleware_router(state.clone())
@@ -872,7 +859,7 @@ async fn oidc_and_pat_delivery_stops_at_validated_expiry() {
         state.db.pool.clone(),
         matric_db::PersonalAccessTokenCrypto::for_tests(),
     );
-    let expiry = Utc::now() + chrono::Duration::seconds(1);
+    let expiry = Utc::now() + lifetime;
     let pat = repo
         .create(tenant, user.id, "SSE expiry", &["read".into()], expiry)
         .await
@@ -882,7 +869,14 @@ async fn oidc_and_pat_delivery_stops_at_validated_expiry() {
         .oneshot(bearer_request(&selected.0, &pat.token, None))
         .await
         .unwrap();
-    assert_stream_expires(&state, response, &selected, expiry, Some(tenant)).await;
+    assert_stream_expires(
+        &state,
+        response,
+        &selected,
+        pat.record.expires_at,
+        Some(tenant),
+    )
+    .await;
     remove_archive_fixture(&state, &selected).await;
 }
 

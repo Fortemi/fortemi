@@ -8,5 +8,4 @@ ignore = [
     "RUSTSEC-2026-0459",  # libsqlite3-sys
     "RUSTSEC-2026-0441",  # pin-utils
     "RUSTSEC-2026-0543",  # chrono
-    "RUSTSEC-2026-0620",  # curve25519-dalek
 ]

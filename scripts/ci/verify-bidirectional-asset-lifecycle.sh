@@ -2,6 +2,7 @@
 set -euo pipefail
 
 FORTEMI_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+node "$FORTEMI_ROOT/scripts/require-node.cjs"
 SUITE_ROOT="${FORTEMI_SUITE_ROOT:-$(cd "$FORTEMI_ROOT/.." && pwd)}"
 MODE="${1:-focused}"
 

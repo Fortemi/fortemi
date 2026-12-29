@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "release": "v2026.11.3",
+  "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
+  "source_sha256": "0fd2985da2ed1a5b3d4d6ff78ce72028c96a1891bd2e04161883a07e1d6fba93",
+  "controls": {
+    "chat-discovery-destination": {
+      "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",
+      "sources": ["docs/releases/v2026.11.3-announcement.md"],
+      "profiles": ["community", "hosted"],
+      "implementation": [
+        "crates/matric-api/src/handlers/chat.rs#list_chat_models",
+        "crates/matric-inference/src/discovery.rs#discover_models",
+        "crates/matric-inference/src/discovery/ollama_details.rs#context_window",
+        "crates/matric-inference/src/chat_context.rs#fetch_openai_compatible_models_with_limits",
+        "crates/matric-inference/src/destination_policy.rs#authorize_with_resolver"
+      ],
+      "tests": [
+        "crates/matric-api/src/handlers/chat.rs#test_build_model_info_unknown_model_gets_default_window",
+        "crates/matric-api/src/handlers/chat_discovery_tests.rs#unknown_generation_models_keep_a_positive_window_over_http",
+        "crates/matric-api/src/handlers/chat_discovery_tests.rs#ollama_tag_windows_follow_cache_freshness_and_model_role",
+        "crates/matric-inference/src/chat_context.rs#fetch_models_sends_bearer_and_parses"
+      ],
+      "negative_tests": [
+        "crates/matric-api/src/handlers/chat.rs#test_build_model_info_embedding_is_marked_and_not_defaulted",
+        "crates/matric-inference/src/discovery/ollama_details.rs#tag_context_uses_the_first_positive_integer",
+        "crates/matric-inference/src/chat_context.rs#fetch_rejects_oversized_chunked_body_without_content_length",
+        "crates/matric-inference/src/destination_policy.rs#hosted_rejects_mixed_public_and_private_dns_answers",
+        "crates/matric-inference/src/destination_policy.rs#approved_client_does_not_follow_redirects"
+      ],
+      "jobs": ["build"],
+      "gaps": [
+        {"status": "unverified", "owner": "#1350", "reason": "Discovery does not establish that Ollama generation used the registered base URL in this release."}
+      ]
+    },
+    "hosted-authorization-rls": {
+      "requirement": "Enforce role and tenant boundaries in policy evaluation and database access under forced row-level security.",
+      "sources": ["docs/architecture/adr/ADR-089-authorization-policy-trait.md", "docs/architecture/adr/ADR-090-multi-tenancy-model.md", "migrations/20260824010000_tenant_registry_and_forced_rls.sql"],
+      "profiles": ["hosted"],
+      "implementation": [
+        "crates/matric-core/src/authorization.rs#RoleBasedPolicy",
+        "crates/matric-db/src/archives.rs#apply_tenant_rls"
+      ],
+      "tests": [
+        "crates/matric-core/src/authorization.rs#role_policy_allows_matching_rest_scope",
+        "crates/matric-db/tests/tenant_isolation_matrix_test.rs#ti_06_same_connection_reused_between_users_isolates"
+      ],
+      "negative_tests": [
+        "crates/matric-core/src/authorization.rs#role_policy_denies_cross_tenant_resource",
+        "crates/matric-db/tests/tenant_isolation_matrix_test.rs#ti_02_user_b_cannot_fetch_user_a_note_by_uuid"
+      ],
+      "jobs": ["build"],
+      "gaps": [
+        {"status": "missing", "owner": "#1136", "reason": "No approved production qualification envelope or exact consumer receipts."},
+        {"status": "unverified", "owner": "#1137", "reason": "Unit and database cases leave live tenant isolation across the complete execution lifecycle unqualified."}
+      ]
+    },
+    "fts-admission-fallback": {
+      "requirement": "Select the eligible lexical admission path, retain tenant isolation and retry the direct query on cap overflow.",
+      "sources": ["docs/releases/v2026.11.2-announcement.md", "migrations/20261120010000_fts_admission_function.sql"],
+      "profiles": ["community", "external-oidc", "hosted"],
+      "implementation": [
+        "crates/matric-db/src/fts_admission.rs#configure",
+        "crates/matric-db/src/search_candidates.rs#with_admission_fallback"
+      ],
+      "tests": [
+        "crates/matric-db/tests/fts_admission_rls_test.rs#function_path_matches_direct_path_under_non_bypass_role",
+        "crates/matric-db/tests/fts_admission_rls_test.rs#function_path_activates_only_for_eligible_deployments"
+      ],
+      "negative_tests": [
+        "crates/matric-db/tests/fts_admission_rls_test.rs#exceeding_the_admission_cap_falls_back_to_the_direct_path",
+        "crates/matric-db/tests/fts_admission_rls_test.rs#owner_without_bypassrls_fails_closed_without_a_silent_fallback"
+      ],
+      "jobs": ["build"],
+      "gaps": [
+        {"status": "unverified", "owner": "#1348", "reason": "Plan and fallback checks do not measure end-to-end latency on the reported large production corpus."}
+      ]
+    },
+    "embedding-import-recovery": {
+      "requirement": "Expose applying runs, reject duplicate admission and preserve committed progress through interruption.",
+      "sources": ["docs/releases/v2026.10.11-announcement.md"],
+      "profiles": ["external-embedding"],
+      "implementation": [
+        "crates/matric-db/src/vector_import.rs#import_run_ndjson",
+        "crates/matric-db/src/vector_import/journal.rs#claim",
+        "crates/matric-db/src/vector_import/worker.rs#settle",
+        "crates/matric-db/src/vector_import/journal.rs#save"
+      ],
+      "tests": ["crates/matric-db/tests/embedding_vector_import_test.rs#external_embedding_run_imports_idempotently_orders_and_deletes"],
+      "negative_tests": [
+        "crates/matric-db/tests/embedding_vector_import_test/report_lifecycle.rs#applying_report_is_persisted_readable_and_duplicate_cannot_admit",
+        "crates/matric-api/src/handlers/vector_import.rs#import_run_in_progress_and_failed_retry_are_conflicts"
+      ],
+      "jobs": ["build"],
+      "gaps": [
+        {"status": "unverified", "owner": "#1314", "reason": "The historical build does not establish restart or settlement recovery. The recovery.rs tests require an isolated database and are ignored by default."}
+      ]
+    },
+    "shard-profiles": {
+      "requirement": "Restrict Knowledge Shard claims to registered producer, consumer and profile cells with bound evidence.",
+      "sources": ["docs/architecture/adr/ADR-102-canonical-knowledge-shard-contract.md"],
+      "profiles": ["core-v1", "record-v1", "full-v1"],
+      "implementation": [
+        "scripts/ci/verify-knowledge-shard-matrix.py#validate_matrix_shape",
+        "scripts/ci/verify-knowledge-shard-matrix.py#verify_evidence"
+      ],
+      "tests": ["tests/test_verify_knowledge_shard_matrix.py#MatrixVerifierTest.test_complete_inventory_allows_only_registered_profile_claims"],
+      "negative_tests": [
+        "tests/test_verify_knowledge_shard_matrix.py#MatrixVerifierTest.test_incomplete_cell_cannot_be_relabelled_passed",
+        "tests/test_verify_knowledge_shard_matrix.py#MatrixVerifierTest.test_local_receipt_digest_drift_is_rejected"
+      ],
+      "jobs": ["knowledge-shard-matrix"],
+      "gaps": [
+        {"status": "missing", "owner": "#1355", "reason": "Suite run 121661 job 261800 failed during database initialization. Remaining platforms and aggregation were skipped. No suite portability result."}
+      ]
+    },
+    "dependency-policy": {
+      "requirement": "Review third-party image and feed exceptions, run RustSec and cargo-deny, and constrain ZIP dependencies.",
+      "sources": ["docs/releases/v2026.11.3-announcement.md", "docker/third-party-dependencies.json", ".cargo/audit.toml", "deny.toml"],
+      "profiles": ["container", "rust-workspace"],
+      "implementation": [
+        "scripts/ci/verify-third-party-dependencies.py#validate_review",
+        "scripts/ci/zip-exception-guard.py#check_data"
+      ],
+      "tests": [
+        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_current_repository_passes",
+        "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_current_zip9_only_passes"
+      ],
+      "negative_tests": [
+        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_stale_review_and_expired_exception_are_rejected",
+        "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_unapproved_zip_versions_fail"
+      ],
+      "jobs": ["lint", "audit", "deny"],
+      "gaps": [
+        {"status": "unsupported", "owner": "#1357", "reason": "The release audit allowlist stores RustSec expiry in comments. The ZIP guard cannot enforce those dates."},
+        {"status": "unverified", "owner": "#1364", "reason": "The historical lint result cannot renew the Keycloak image review."},
+        {"status": "unverified", "owner": "#1365", "reason": "The Docker builder feed exception requires a current disposition."}
+      ]
+    },
+    "audit-failure": {
+      "requirement": "Apply producer-specific failure policy during sink outage, including rejection for ready hosted fail-closed producers.",
+      "sources": ["docs/architecture/adr/ADR-091-audit-sink-trait.md", "docs/ops/postgresql-audit-sink.md"],
+      "profiles": ["community", "hosted"],
+      "implementation": [
+        "crates/matric-api/src/audit_policy.rs#outage_disposition",
+        "crates/matric-db/src/audit.rs#check_health"
+      ],
+      "tests": ["crates/matric-api/src/audit_policy.rs#bootstrap_and_community_outage_behavior_are_explicit"],
+      "negative_tests": [
+        "crates/matric-api/src/audit_policy.rs#hosted_ready_outage_matrix_rejects_every_fail_closed_producer",
+        "crates/matric-db/tests/audit_sink_test.rs#sink_requires_tenant_and_surfaces_outage_health_and_failure_policy"
+      ],
+      "jobs": ["build"],
+      "gaps": [
+        {"status": "unverified", "owner": "#711", "reason": "Partial, pending and external producers lack complete hosted outage and recovery evidence."}
+      ]
+    }
+  },
+  "unlinked": [
+    {"path": ".aiwg/working/", "status": "excluded", "owner": "#1359", "reason": "Working drafts are outside the project index and carry no release claims."},
+    {"path": ".aiwg/architecture/adr-rebaseline-checklist-2026-07.md", "status": "misclassified", "owner": "#1359", "reason": "The extractor labels a historical checklist as an ADR. Use the controlling decisions directly."},
+    {"path": ".aiwg/requirements/bidirectional-asset-lifecycle-requirements-2026-07.md", "status": "unlinked", "owner": "#1359", "reason": "Asset lifecycle acceptance is a separate scope from the seven controls."},
+    {"path": ".aiwg/.index/", "status": "untracked", "owner": "#1359", "reason": "Generated project caches are disposable and environment-specific."}
+  ]
+}

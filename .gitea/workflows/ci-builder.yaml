@@ -424,6 +424,12 @@ jobs:
       - name: Prove effective Cargo cache selection
         run: python3 "${CI_SAFETY_TOOLS}/scripts/ci/cargo-cache.py" proof
 
+      - name: Verify release traceability
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/verify-release-traceability.py --revision "${CHAIN_SOURCE_SHA:?}"
+          python3 -B -m unittest discover -s tests -p test_verify_release_traceability.py -v
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -649,7 +655,7 @@ jobs:
   knowledge-shard-matrix:
     name: Knowledge Shard Conformance Matrix
     runs-on: ubuntu-latest
-    container: node:20@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5
+    container: node:24@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f
     defaults:
       run:
         shell: bash
@@ -1388,7 +1394,7 @@ jobs:
           mkdir -p target/al-perf01-receipts
           scripts/ci/verify-asset-lifecycle-perf-receipt.sh \
             target/al-perf01-receipts/default.json
-          FORTEMI_AL_PERF_REPETITIONS=5 \
+          FORTEMI_AL_PERF_REPETITIONS=20 \
             FORTEMI_AL_PERF_EXPECT_CLEAN_CHECKOUT=1 \
             scripts/ci/verify-asset-lifecycle-perf-receipt.sh \
               target/al-perf01-receipts/repeatability.json
@@ -1427,6 +1433,7 @@ jobs:
           python3 scripts/ci/verify-al-perf01-receipt-bundle.py --write-manifest target/al-perf01-receipts
 
       - name: Upload AL-PERF01 asset lifecycle receipts
+        if: always()
         uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5  # v3
         with:
           name: al-perf01-asset-lifecycle-receipts

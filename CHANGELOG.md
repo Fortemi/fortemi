@@ -7,6 +7,12 @@ and this project uses [CalVer](https://calver.org/) versioning: `YYYY.M.PATCH`.
 
 ## [Unreleased]
 
+### Security
+
+- Upgraded `matric-crypto` to `x25519-dalek` 3.0.0 and `curve25519-dalek`
+  5.1.1 and removed the RUSTSEC-2026-0620 exception (#1352). Existing
+  private keys, public keys, addresses and encrypted files need no migration.
+
 ## [2026.11.3] - 2026-11-29
 
 ### Highlights

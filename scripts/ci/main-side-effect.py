@@ -12,7 +12,7 @@ resources = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(resources)
 LOCK = 'fortemi-main-side-effects'
 JOB = 'fortemi.ci.job'
-IMAGE = 'node:20@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5'
+IMAGE = 'node:24@sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f'
 
 
 def job_identity(value, run, attempt, job_id=None):

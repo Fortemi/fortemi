@@ -8,6 +8,7 @@ mod kms;
 mod attachments_job_gate;
 mod attachments_switch;
 mod audit_policy;
+mod client_rate_limit;
 mod event_scope;
 mod evidence_resolution;
 mod global_rate_quota;
@@ -76,12 +77,7 @@ use axum::{
 };
 use base64::Engine;
 use bigdecimal::BigDecimal;
-#[cfg(test)]
-use governor::Quota;
-use governor::{clock::Clock, RateLimiter};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::num::NonZeroU32;
 use system_compatibility::{build_compatibility_response, CompatibilityResponse};
 #[cfg(test)]
 use system_compatibility::{build_compatibility_response_from_inputs, CompatibilityInputs};
@@ -1310,13 +1306,6 @@ use handlers::{
     TitleGenerationHandler,
 };
 
-/// Global rate limiter type (direct quota, no keyed bucketing for personal server).
-type GlobalRateLimiter = RateLimiter<
-    governor::state::NotKeyed,
-    governor::state::InMemoryState,
-    governor::clock::DefaultClock,
->;
-
 static RTP_AUDIO_FRAMES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static RTP_CODEC_DECODE_FAILURES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static RTP_OUTBOX_WRITE_FAILURES_TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -1354,8 +1343,8 @@ struct AppState {
     search: Arc<HybridSearchEngine>,
     /// OAuth2 issuer URL (base URL of the server).
     issuer: String,
-    /// Global rate limiter (None if rate limiting is disabled).
-    rate_limiter: Option<Arc<GlobalRateLimiter>>,
+    /// Process-local default and optional per-client quotas.
+    rate_limiter: Option<Arc<client_rate_limit::RateLimits>>,
     /// Pre-authentication failure budget per client IP (None if disabled).
     auth_failure_limiter: Option<Arc<AuthFailureLimiter>>,
     /// Shared atomic request admission required by hosted multi-instance mode.
@@ -1467,7 +1456,7 @@ struct AppState {
     /// Extraction strategies that are actually registered and available.
     extraction_strategies: Vec<String>,
     /// Hot-swappable inference runtime for generation backend + provider registry (#569).
-    /// Use accessor methods `generation_backend()` and `provider_registry()` for reads.
+    /// Read the backend, registry and availability together under one read lock.
     inference_runtime: Arc<std::sync::RwLock<InferenceRuntime>>,
     /// Pause state for global and per-archive job processing control (Issue #466).
     pause_state: Option<PauseState>,
@@ -1510,15 +1499,6 @@ impl AppState {
         tokio::spawn(async move {
             probe.run(&runtime, &bus, &db).await;
         });
-    }
-
-    /// Get the current generation backend (clones the Arc, drops lock immediately).
-    fn generation_backend(&self) -> Option<Arc<dyn GenerationBackend>> {
-        self.inference_runtime
-            .read()
-            .unwrap()
-            .generation_backend
-            .clone()
     }
 
     /// Get the current provider registry (clones the Arc, drops lock immediately).
@@ -2542,8 +2522,9 @@ struct StartupSecurityConfig {
     call_recording_require_confirmation: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct RateLimitConfig {
+    overrides: client_rate_limit::Overrides,
     enabled: bool,
     requests: u32,
     period_secs: u64,
@@ -2946,7 +2927,11 @@ where
         env("RATE_LIMIT_PERIOD_SECS").as_deref(),
     )?;
 
+    let overrides =
+        client_rate_limit::parse_overrides(env("RATE_LIMIT_CLIENT_OVERRIDES").as_deref())?;
+
     Ok(RateLimitConfig {
+        overrides,
         enabled,
         requests,
         period_secs,
@@ -3787,7 +3772,23 @@ fn parse_allowed_origins_value(origins_str: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
-fn cors_layer(allowed_origins: Vec<HeaderValue>) -> CorsLayer {
+fn cors_layer(allowed_origins: Vec<HeaderValue>, client_quotas: bool) -> CorsLayer {
+    let mut exposed = vec![
+        header::ACCEPT_RANGES,
+        header::CONTENT_RANGE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_DISPOSITION,
+        header::ETAG,
+        header::LOCATION,
+        header::RETRY_AFTER,
+        "x-request-id".parse().unwrap(),
+        "Tus-Resumable".parse().unwrap(),
+        "Upload-Offset".parse().unwrap(),
+    ];
+    if client_quotas {
+        exposed.push(header::HeaderName::from_static("ratelimit"));
+        exposed.push(header::HeaderName::from_static("ratelimit-policy"));
+    }
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([
@@ -3810,18 +3811,7 @@ fn cors_layer(allowed_origins: Vec<HeaderValue>) -> CorsLayer {
             "Upload-Metadata".parse().unwrap(),
             "Upload-Offset".parse().unwrap(),
         ])
-        .expose_headers([
-            header::ACCEPT_RANGES,
-            header::CONTENT_RANGE,
-            header::CONTENT_LENGTH,
-            header::CONTENT_DISPOSITION,
-            header::ETAG,
-            header::LOCATION,
-            header::RETRY_AFTER,
-            "x-request-id".parse().unwrap(),
-            "Tus-Resumable".parse().unwrap(),
-            "Upload-Offset".parse().unwrap(),
-        ])
+        .expose_headers(exposed)
         .allow_credentials(true)
         .max_age(std::time::Duration::from_secs(
             matric_core::defaults::CORS_MAX_AGE_SECS,
@@ -4144,14 +4134,15 @@ async fn main() -> anyhow::Result<()> {
     };
 
     info!(
-        "Rate limiting: {} ({} requests per {} seconds)",
+        "Rate limiting: {} ({} requests per {} seconds, {} client overrides)",
         if rate_limit_config.enabled {
             "enabled"
         } else {
             "disabled"
         },
         rate_limit_config.requests,
-        rate_limit_config.period_secs
+        rate_limit_config.period_secs,
+        rate_limit_config.overrides.len()
     );
 
     // ADR-094: fail-closed authentication default.
@@ -5122,11 +5113,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Create rate limiter if enabled
     let rate_limiter = if rate_limit_config.enabled {
-        let quota = global_rate_quota::quota_for_requests(
-            rate_limit_config.requests,
-            rate_limit_config.period_secs,
-        )?;
-        Some(Arc::new(RateLimiter::direct(quota)))
+        Some(Arc::new(client_rate_limit::RateLimits::new(
+            rate_limit_config,
+        )?))
     } else {
         None
     };
@@ -6166,7 +6155,13 @@ fn production_router(state: AppState, http_telemetry: otel::HttpTelemetryState) 
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer({
             // Issue #462: Secure CORS configuration with origin whitelist
-            cors_layer(parse_allowed_origins())
+            cors_layer(
+                parse_allowed_origins(),
+                state
+                    .rate_limiter
+                    .as_ref()
+                    .is_some_and(|limits| limits.has_overrides()),
+            )
         })
         // Allow up to 2GB uploads for database backups and knowledge shards
         .layer(RequestBodyLimitLayer::new(max_body_size)) // 2 GB
@@ -10164,17 +10159,6 @@ fn rate_limit_rejection_response(wait: std::time::Duration) -> axum::response::R
     response
 }
 
-fn current_rate_limit_rejection(
-    limiter: Option<&GlobalRateLimiter>,
-) -> Option<axum::response::Response> {
-    let limiter = limiter?;
-    let rejection = limiter.check().err()?;
-    let clock = governor::clock::DefaultClock::default();
-    Some(rate_limit_rejection_response(
-        rejection.wait_time_from(clock.now()),
-    ))
-}
-
 async fn rate_limit_middleware(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -10189,11 +10173,10 @@ async fn rate_limit_middleware(
         return hosted_quota_response(&state, request, next).await;
     }
 
-    if let Some(response) = current_rate_limit_rejection(state.rate_limiter.as_deref()) {
-        tracing::warn!("Rate limit exceeded");
-        return response;
+    match state.rate_limiter.as_deref() {
+        Some(limits) => limits.admit(request, next).await,
+        None => next.run(request).await,
     }
-    next.run(request).await
 }
 
 async fn hosted_quota_response(
@@ -10425,6 +10408,10 @@ fn append_quota_headers(response: &mut axum::response::Response, decision: &Requ
         decision.policy_id, decision.policy_version
     );
     let state = format!("\"{}\";r={visible_remaining};t={reset}", decision.policy_id);
+    insert_quota_headers(response, policy, state);
+}
+
+fn insert_quota_headers(response: &mut Response, policy: String, state: String) {
     if let (Ok(policy), Ok(state)) = (
         HeaderValue::from_str(&policy),
         HeaderValue::from_str(&state),
@@ -10815,6 +10802,7 @@ impl BearerValidationFailure {
         }
     }
 
+    #[cfg(feature = "hosted-auth")]
     fn too_many_requests() -> Self {
         Self {
             status: StatusCode::TOO_MANY_REQUESTS,
@@ -11724,7 +11712,7 @@ async fn admit_route_archive_targets(
     enforce_route_archive_isolation(state, request.method(), request.extensions()).await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "hosted-auth"))]
 async fn archive_isolation_middleware(
     State(state): State<AppState>,
     mut request: axum::http::Request<Body>,
@@ -14543,19 +14531,26 @@ fn is_public_incoming_webhook_route(method: &axum::http::Method, path: &str) -> 
 /// Get rate limiting status.
 #[utoipa::path(get, path = "/api/v1/rate-limit/status", tag = "System",
     responses((status = 200, description = "Success")))]
-async fn rate_limit_status(State(state): State<AppState>) -> impl IntoResponse {
+async fn rate_limit_status(
+    State(state): State<AppState>,
+    capacity: Option<Extension<client_rate_limit::Capacity>>,
+) -> impl IntoResponse {
     if let Some(gate) = &state.hosted_quota {
         Json(hosted_rate_limit_status_payload(
             gate.policy(),
             &gate.health(),
         ))
     } else if state.rate_limiter.is_some() {
-        Json(serde_json::json!({
+        let mut payload = serde_json::json!({
             "enabled": true,
             "mode": "community_process_local",
             "shared_state": "not_required",
             "reservation_reconciliation": "not_required",
-        }))
+        });
+        if let Some(Extension(capacity)) = capacity {
+            payload["quota"] = serde_json::json!(capacity);
+        }
+        Json(payload)
     } else {
         Json(serde_json::json!({
             "enabled": false,
@@ -24105,6 +24100,7 @@ async fn search_notes(
         eligible_fts_cache_key(&state.search_cache, &query, &archive_ctx.schema, limit)
     };
 
+    let cache_started = std::time::Instant::now();
     // Check cache first
     if let Some(ref key) = cache_key {
         if let Some(cached) = state.search_cache.get::<SearchResponse>(key).await {
@@ -24112,12 +24108,15 @@ async fn search_notes(
                 query_len = telemetry_text_len(&query.q),
                 has_filters = query.filters.is_some(),
                 archive_schema_len = telemetry_text_len(&archive_ctx.schema),
+                cache_ms = cache_started.elapsed().as_millis() as u64,
                 "Search cache hit"
             );
             return Ok(Json(cached));
         }
     }
 
+    let cache_ms = cache_started.elapsed().as_millis() as u64;
+    let setup_started = std::time::Instant::now();
     let mut config = match query.mode.as_deref() {
         Some("fts") => HybridSearchConfig::fts_only(),
         Some("semantic") => HybridSearchConfig::semantic_only(),
@@ -24156,49 +24155,37 @@ async fn search_notes(
     // Resolve the target set before generating a query vector. Set-scoped
     // searches must use the same model/dimension contract as their stored
     // embeddings; unscoped searches use the archive's default set when available.
+    let needs_embedding = config.semantic_weight > 0.0;
     let lookup_slug = query
         .embedding_set
         .clone()
-        .or_else(|| (config.semantic_weight > 0.0).then(|| "default".to_string()));
-    let lookup_db = state.db.clone();
-    let (resolved_set, resolved_profile) = with_request_schema(
-        &state,
-        scope.clone(),
-        archive_ctx.schema.clone(),
-        move |connection| {
-            Box::pin(async move {
-                let set = match lookup_slug {
-                    Some(slug) => {
-                        lookup_db
-                            .embedding_sets
-                            .get_by_slug_tx(connection, &slug)
-                            .await?
-                    }
-                    None => None,
-                };
-                let profile = if let Some(set) = &set {
-                    match set.embedding_config_id {
-                        Some(id) => {
-                            lookup_db
-                                .embedding_sets
-                                .get_config_tx(connection, id)
-                                .await?
+        .or_else(|| needs_embedding.then(|| "default".to_string()));
+    let (resolved_set, resolved_profile) = if let Some(slug) = lookup_slug {
+        let sets = matric_db::PgEmbeddingSetRepository::new(state.db.pool.clone());
+        with_request_schema(
+            &state,
+            scope.clone(),
+            archive_ctx.schema.clone(),
+            move |connection| {
+                Box::pin(async move {
+                    let set = sets.get_by_slug_tx(connection, &slug).await?;
+                    // FTS uses an explicit set for membership filtering only.
+                    let profile = if let Some(set) = set.as_ref().filter(|_| needs_embedding) {
+                        match set.embedding_config_id {
+                            Some(id) => sets.get_config_tx(connection, id).await?,
+                            None => sets.get_default_config_tx(connection).await?,
                         }
-                        None => {
-                            lookup_db
-                                .embedding_sets
-                                .get_default_config_tx(connection)
-                                .await?
-                        }
-                    }
-                } else {
-                    None
-                };
-                Ok((set, profile))
-            })
-        },
-    )
-    .await?;
+                    } else {
+                        None
+                    };
+                    Ok((set, profile))
+                })
+            },
+        )
+        .await?
+    } else {
+        (None, None)
+    };
     let mut embedding_set_id = None;
     let mut embedding_contract_set_id = None;
     let mut embedding_profile = None;
@@ -24212,10 +24199,9 @@ async fn search_notes(
         embedding_truncate_dimension = set.truncate_dim;
         embedding_query_template = set.query_template;
 
-        let profile = resolved_profile;
-        if let Some(profile) = profile {
+        if let Some(profile) = resolved_profile {
             embedding_profile = Some(profile);
-        } else {
+        } else if needs_embedding {
             embedding_contract_failure = Some(SearchEmbeddingFailure {
                 code: "embedding_contract_unavailable",
                 provider_id_len: 0,
@@ -24352,6 +24338,8 @@ async fn search_notes(
         request = request.with_updated_before(ts);
     }
 
+    let setup_ms = setup_started.elapsed().as_millis() as u64;
+    let retrieval_started = std::time::Instant::now();
     let results = with_request_schema(
         &state,
         scope,
@@ -24362,6 +24350,16 @@ async fn search_notes(
     )
     .await?;
     let total = results.len();
+
+    tracing::info!(
+        requested_mode,
+        limit,
+        cache_ms,
+        setup_ms,
+        retrieval_ms = retrieval_started.elapsed().as_millis() as u64,
+        result_count = total,
+        "Search request stage timings"
+    );
 
     let response = SearchResponse {
         results,
@@ -46845,9 +46843,10 @@ mod tests {
     async fn cors_preflight(requested_headers: &str) -> axum::response::Response {
         Router::new()
             .route("/health", get(|| async { StatusCode::OK }))
-            .layer(cors_layer(vec![HeaderValue::from_static(
-                "http://127.0.0.1:1421",
-            )]))
+            .layer(cors_layer(
+                vec![HeaderValue::from_static("http://127.0.0.1:1421")],
+                false,
+            ))
             .oneshot(
                 axum::http::Request::builder()
                     .method(Method::OPTIONS)
@@ -46889,9 +46888,10 @@ mod tests {
                 "/health",
                 get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]) }),
             )
-            .layer(cors_layer(vec![HeaderValue::from_static(
-                "http://127.0.0.1:1421",
-            )]))
+            .layer(cors_layer(
+                vec![HeaderValue::from_static("http://127.0.0.1:1421")],
+                false,
+            ))
             .oneshot(
                 axum::http::Request::builder()
                     .method(Method::GET)
@@ -46930,44 +46930,6 @@ mod tests {
             )),
             MAX_RATE_LIMIT_PERIOD_SECS
         );
-    }
-
-    #[tokio::test]
-    async fn current_rate_limit_rejection_covers_disabled_allowed_and_denied() {
-        assert!(current_rate_limit_rejection(None).is_none());
-
-        let limiter = RateLimiter::direct(Quota::per_second(
-            NonZeroU32::new(1).expect("non-zero test quota"),
-        ));
-        assert!(current_rate_limit_rejection(Some(&limiter)).is_none());
-
-        let response = current_rate_limit_rejection(Some(&limiter))
-            .expect("second immediate request must be denied");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-        assert_eq!(
-            response
-                .headers()
-                .get_all(header::RETRY_AFTER)
-                .iter()
-                .count(),
-            1
-        );
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(!response.headers().contains_key("ratelimit"));
-        assert!(!response.headers().contains_key("ratelimit-policy"));
-        assert!(!response.headers().contains_key("x-ratelimit-limit"));
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            problem["type"],
-            "https://fortemi.com/problems/rate-limit-exceeded"
-        );
-        assert_eq!(problem["status"], 429);
-        assert!(problem.get("retry_after").is_none());
     }
 
     #[test]
@@ -77863,14 +77825,18 @@ not-json
 
     // #1340: concepts/provenance reads bind to their backing note.
     #[tokio::test]
-    async fn note_scoped_concepts_and_provenance_reads_allow_owned_note_for_read_principal() {
+    async fn note_scoped_concepts_follow_hosted_note_read_policy() {
+        assert_hosted_note_read_policy("/concepts").await;
+    }
+
+    #[tokio::test]
+    async fn note_scoped_provenance_follows_hosted_note_read_policy() {
+        assert_hosted_note_read_policy("/provenance").await;
+    }
+
+    async fn assert_hosted_note_read_policy(suffix: &str) {
         let note_id = Uuid::parse_str(NOTE_SCOPED_READ_NOTE_ID).unwrap();
-        for (method, suffix) in [
-            (Method::GET, "/concepts"),
-            (Method::HEAD, "/concepts"),
-            (Method::GET, "/provenance"),
-            (Method::HEAD, "/provenance"),
-        ] {
+        for method in [Method::GET, Method::HEAD] {
             let input = note_scoped_read_input(method.clone(), suffix);
             assert_eq!(
                 route_policy::backing_resource_normalizer(&input),
@@ -77883,24 +77849,29 @@ not-json
             })
             .await;
             assert_eq!(normalized.resource.attrs["resource_id_normalized"], true);
-            authorize_policy_input(
-                &RoleBasedPolicy,
-                &TracingSink,
-                &read_api_key_auth(),
-                &normalized,
-            )
-            .await
-            .unwrap_or_else(|_| panic!("{method} {suffix} must allow an owned note"));
+            for (scope, expected) in [
+                ("read", Ok(())),
+                ("write", Ok(())),
+                ("mcp", Err(StatusCode::FORBIDDEN)),
+            ] {
+                let auth = Auth {
+                    principal: AuthPrincipal::ApiKey {
+                        key_id: Uuid::new_v4(),
+                        scope: scope.to_string(),
+                    },
+                };
+                let result =
+                    authorize_policy_input(&RoleBasedPolicy, &TracingSink, &auth, &normalized)
+                        .await
+                        .map_err(|response| response.status());
+                assert_eq!(result, expected, "{method} {suffix} with {scope} scope");
+            }
         }
-    }
 
-    #[tokio::test]
-    async fn note_scoped_reads_deny_cross_tenant_or_missing_note_like_note_route() {
         // The production lookup is tenant-predicated, so a foreign-tenant note
         // is indistinguishable from a missing one: Ok(false).
-        let mut statuses = Vec::new();
-        for suffix in ["", "/concepts", "/provenance"] {
-            let input = note_scoped_read_input(Method::GET, suffix);
+        for path in ["", suffix] {
+            let input = note_scoped_read_input(Method::GET, path);
             let normalized =
                 normalize_note_route_policy_input(input, |_lookup_id| async move { Ok(false) })
                     .await;
@@ -77913,10 +77884,8 @@ not-json
             )
             .await
             .expect_err("missing or cross-tenant note must fail closed");
-            statuses.push(response.status());
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET {path}");
         }
-        assert_eq!(statuses[0], StatusCode::FORBIDDEN);
-        assert!(statuses.iter().all(|status| *status == statuses[0]));
     }
 
     #[tokio::test]
@@ -84656,6 +84625,16 @@ not-json
             }
         }
         assert!(checked > 0, "complete-catalog routes document their 403");
+    }
+
+    #[test]
+    fn delete_attachment_openapi_reports_200_instead_of_204() {
+        let document: serde_yaml::Value =
+            serde_yaml::from_str(&openapi_yaml_with_problem_contract()).expect("generated OpenAPI");
+        let responses =
+            &document["paths"]["/api/v1/attachments/{attachment_id}"]["delete"]["responses"];
+        assert!(responses.get("200").is_some());
+        assert!(responses.get("204").is_none());
     }
 
     #[test]

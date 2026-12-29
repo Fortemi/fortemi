@@ -1,0 +1,37 @@
+{
+  "reviewed_at": "2026-12-28",
+  "update_cadence_days": 90,
+  "owner": "Fortemi CI maintainers",
+  "review_evidence": "docs/content/container-dependency-trust.md#builder-package-review-2026-12-28",
+  "rollback": "Restore the last qualified builder by digest or rebuild with its reviewed lock and matching Dockerfile.",
+  "artifacts": [
+    {
+      "architecture": "amd64",
+      "package": "docker-buildx-plugin",
+      "version": "0.38.1-1~debian.12~bookworm",
+      "url": "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/amd64/docker-buildx-plugin_0.38.1-1~debian.12~bookworm_amd64.deb",
+      "sha256": "4c8cea81b803b004e95ab646743a6c5f1d5dae19ff69f7fdced5a32299ce8383"
+    },
+    {
+      "architecture": "amd64",
+      "package": "docker-ce-cli",
+      "version": "5:29.9.3-1~debian.12~bookworm",
+      "url": "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/amd64/docker-ce-cli_29.9.3-1~debian.12~bookworm_amd64.deb",
+      "sha256": "23585389cd1f92d7b2a61e0127a93c11011261aadf7fdf83e28a7817bd89e0aa"
+    },
+    {
+      "architecture": "arm64",
+      "package": "docker-buildx-plugin",
+      "version": "0.38.1-1~debian.12~bookworm",
+      "url": "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/arm64/docker-buildx-plugin_0.38.1-1~debian.12~bookworm_arm64.deb",
+      "sha256": "26012080cd0b07ffd1cbc57059db87ed4f2388082213800ff234cddbddcd61ca"
+    },
+    {
+      "architecture": "arm64",
+      "package": "docker-ce-cli",
+      "version": "5:29.9.3-1~debian.12~bookworm",
+      "url": "https://download.docker.com/linux/debian/dists/bookworm/pool/stable/arm64/docker-ce-cli_29.9.3-1~debian.12~bookworm_arm64.deb",
+      "sha256": "50c7e64dec8530341f9137613e4b8127c5269f3d45219dcf1a197cd8ef5b8512"
+    }
+  ]
+}

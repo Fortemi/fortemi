@@ -18,6 +18,7 @@
  * Run with custom API: MATRIC_MEMORY_URL=http://localhost:3000 node test-mcp-connectivity.js
  */
 
+import '../scripts/require-node.cjs';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';

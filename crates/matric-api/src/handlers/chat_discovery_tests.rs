@@ -3,10 +3,8 @@
 use super::*;
 use tower::ServiceExt;
 
-#[tokio::test]
-async fn unavailable_catalog_returns_503_problem_over_http() {
-    let state = state_with(vec![closed_ollama()], "ollama", "local").await;
-    let response = Router::new()
+async fn get_catalog(state: AppState) -> Response {
+    Router::new()
         .route("/api/v1/chat/models", get(list_chat_models))
         .with_state(state)
         .oneshot(
@@ -15,7 +13,13 @@ async fn unavailable_catalog_returns_503_problem_over_http() {
                 .unwrap(),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unavailable_catalog_returns_503_problem_over_http() {
+    let state = state_with(vec![closed_ollama()], "ollama", "local").await;
+    let response = get_catalog(state).await;
     assert_eq!(
         response.headers()[header::CONTENT_TYPE],
         "application/problem+json"
@@ -171,4 +175,94 @@ async fn slash_qualified_latest_uses_ollama_with_another_default() {
         assert_eq!(body["model_info"]["model"], "ollama:local:latest");
     }
     assert_eq!(log.chat_hits.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn unknown_generation_models_keep_a_positive_window_over_http() {
+    for (id, name, other) in [
+        ("llamacpp", "fortemi-chat", "openai"),
+        ("openai", "gpt-6.1-sol", "llamacpp"),
+    ] {
+        assert!(ModelRegistry::new().get(name).is_none());
+        let (addr, _) = openai_mock(vec![(name, 0)]).await;
+        let url = format!("http://{addr}/v1");
+        let mut embedder = provider(other, url.clone(), Some("k"), false);
+        embedder.capabilities = vec![ProviderCapability::Embedding];
+        let state = state_with(
+            vec![
+                closed_ollama(),
+                provider(id, url, Some("k"), true),
+                embedder,
+            ],
+            id,
+            name,
+        )
+        .await;
+
+        let (status, catalog) = body_json(get_catalog(state).await).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(catalog["default_model"], name);
+        assert_eq!(catalog["models"].as_array().unwrap().len(), 1);
+        let info = entry(&catalog, name);
+        assert_eq!(info["kind"], "chat");
+        assert_eq!(info["context_window_source"], "default");
+        assert_eq!(
+            info["context_window"],
+            matric_inference::DEFAULT_CHAT_CONTEXT_WINDOW
+        );
+    }
+}
+
+async fn ollama_with_tag_windows() -> SocketAddr {
+    let tags = serde_json::json!({"models": [
+        {"name": "local", "size": 1, "details": {"context_length": 16384}},
+        {"name": "other", "size": 1, "details": {"context_length": 0, "context_window": 4096}},
+        {"name": "unknown", "size": 1, "details": {"context_length": "invalid"}},
+        {"name": "nomic-embed-text", "size": 1, "details": {"context_length": 2048}}
+    ]});
+    let chat = serde_json::json!({
+        "message": {"role": "assistant", "content": "ok"},
+        "done": true
+    });
+    let router = Router::new()
+        .route("/api/tags", get(move || async move { Json(tags) }))
+        .route("/api/chat", post(move || async move { Json(chat) }));
+    serve(router).await
+}
+
+#[tokio::test]
+async fn ollama_tag_windows_follow_cache_freshness_and_model_role() {
+    use matric_inference::chat_catalog::CatalogConfig;
+    use matric_inference::chat_ollama_cache::OllamaDiscoveryCache;
+
+    let addr = ollama_with_tag_windows().await;
+    let mut state = state_with(
+        vec![provider("ollama", format!("http://{addr}"), None, true)],
+        "ollama",
+        "local",
+    )
+    .await;
+    state.ollama_discovery_cache = Arc::new(OllamaDiscoveryCache::new(CatalogConfig {
+        fresh_ttl: Duration::ZERO,
+        ..Default::default()
+    }));
+
+    let (status, catalog) = body_json(get_catalog(state.clone()).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(catalog["models"].as_array().unwrap().len(), 3);
+    let local = entry(&catalog, "local");
+    assert_eq!(local["kind"], "chat");
+    assert_eq!(local["context_window"], 16384);
+    assert_eq!(local["context_window_source"], "provider");
+    assert_eq!(local["context_window_stale"], true);
+    assert_eq!(entry(&catalog, "other")["context_window"], 4096);
+    assert_eq!(
+        entry(&catalog, "unknown")["context_window_source"],
+        "default"
+    );
+    assert_eq!(entry(&catalog, "unknown")["context_window_stale"], false);
+    assert_eq!(&sync_post(&state, None).await.1["model_info"], local);
+    let fresh = post_model_info_for(&state, "local").await;
+    assert_eq!(fresh["context_window"], 16384);
+    assert_eq!(fresh["context_window_stale"], false);
 }
