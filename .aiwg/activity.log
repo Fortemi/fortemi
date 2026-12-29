@@ -21,3 +21,4 @@
 ## [2026-12-29 14:49] update | roadmap: advanced #1347 — verified Ollama tag limits and llama.cpp and OpenAI fallbacks. All 105 chat tests passed.
 ## [2026-12-29 17:06] update | roadmap: advanced #1341 — added verified client quotas, shared fallback, headers and OpenTelemetry gauges.
 ## [2026-12-29 17:02] update | roadmap: advanced #1336, #1337 — package and private pull checks passed. Approval and release gates remain open.
+## [2026-12-29 18:32] update | roadmap: advanced #1357 — PR #1392 removed the Dalek waiver and renewed four others. Audit, deny and expiry checks passed.

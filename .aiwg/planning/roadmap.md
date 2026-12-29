@@ -1096,6 +1096,7 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1357 / PR #1392 retired the Dalek exception after #1352. Owner-approved exceptions expire at 00:00 UTC on January 12, 2027 (rsa, libsqlite3-sys, pin-utils) and January 26 (chrono). Cargo audit and deny passed locally for both lockfiles. Hosted CI remains pending.
 - 2026-12-29 — #1341 added independent process-local quotas for verified OIDC and OAuth clients, with a shared default, caller-specific headers and OpenTelemetry gauges. The hosted Redis gate remains unchanged.
 - 2026-12-29 — #1336 / #1337 documented delivery options and approval gates. The package check validates four hosted Core workloads and rejects nine invalid fixtures. No release or launch authorization.
 - 2026-12-29 — #1347 passed 105 chat tests, including API coverage for `fortemi-chat`, `gpt-6.1-sol`, embedding exclusion and stale Ollama context limits.
