@@ -11,7 +11,8 @@
 //! 1. explicit operator override ([`ENV_CHAT_CONTEXT_WINDOWS`]);
 //! 2. provider-reported **runtime** context from the OpenAI-compatible
 //!    `GET {base}/models` response (`context_length`, `context_window`,
-//!    `max_model_len`, `meta.n_ctx`);
+//!    `max_model_len`, `meta.n_ctx`) or Ollama `/api/tags` details
+//!    (`context_length`, `context_window`);
 //! 3. the static registry (`ModelProfile::native_context`);
 //! 4. a provider-reported **training** maximum (`meta.n_ctx_train`), used only
 //!    as an *estimate* (see below);
@@ -337,7 +338,7 @@ impl std::fmt::Debug for ProviderModelEntry {
     }
 }
 
-fn positive_usize(value: &serde_json::Value) -> Option<usize> {
+pub(crate) fn positive_usize(value: &serde_json::Value) -> Option<usize> {
     value
         .as_u64()
         .filter(|v| *v > 0)

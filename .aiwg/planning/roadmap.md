@@ -974,6 +974,7 @@ Detailed evidence and cleanup recommendations: `.aiwg/planning/issue-roadmap-aud
 **Gating:** Phase 0 contracts (partial — error shape, config validation). **Parallel to Phase 2.**
 Single-user desktop product; no multi-tenancy or advanced OAuth.
 
+- [~] **#1347** Chat model discovery uses optional Ollama tag limits and preserves a positive fallback for unregistered generation models. Local HTTP regressions pass for llama.cpp and OpenAI. Delivery remains pending.
 - [x] **#1098** embedding-job timeout/panic/recovery correction is closed on engineering, release and forwarded customer confirmation; remaining field-window/sign-off work belongs to #1041.
 - [~] **#1041** complete February-to-current upgrade hypercare. The 102,000-note seeded upgrade and backup restore passed; published 2026.9.6 Gitea bundle startup/recovery checks also passed. GHCR/native delivery, field-report reconciliation, the observation window and explicit sign-off remain open. See the [Lane A delivery ledger](lane-a-delivery-2026-09.md).
 - [ ] **#884** finish ADR-094 sidecar AuthContext + middleware coverage; basic MCP any-client on the user's own data via local/API-key auth.
@@ -1094,6 +1095,7 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1347 passed 105 chat tests, including API coverage for `fortemi-chat`, `gpt-6.1-sol`, embedding exclusion and stale Ollama context limits.
 - 2026-12-29 — #1356 added synthetic manifest replay and a fail-closed readiness gate. Seven offline tests passed.
 
 - 2026-12-29 — #1405 refreshed the stale OpenAPI checksum. The local API export matched the published YAML byte for byte and passed receipt verification. Hosted CI remains pending.

@@ -30,7 +30,7 @@ use matric_inference::chat_catalog::{policy_fetcher, CatalogKey};
 use matric_inference::chat_context::{
     is_embedding_only, ContextWindowConfig, ModelRole, ProviderContextReport,
 };
-use matric_inference::chat_ollama_cache::DiscoveryFetcher;
+use matric_inference::chat_ollama_cache::{DiscoveryFetcher, DiscoverySnapshot};
 use matric_inference::destination_policy::{DestinationPolicyError, DestinationSource};
 use matric_inference::discovery::{DiscoveredModel, ModelDiscovery, DISCOVERY_TIMEOUT};
 use matric_inference::profiles::ModelRegistry;
@@ -512,6 +512,7 @@ struct ChatTarget {
     registry: Arc<ProviderRegistry>,
     /// The model's Ollama discovery entry, when discovery ran.
     discovered: Option<DiscoveredModel>,
+    discovery_stale: bool,
 }
 
 impl ChatTarget {
@@ -522,6 +523,7 @@ impl ChatTarget {
             model: self.discovered.as_ref().map_or(&self.model, |m| &m.name),
             role: self.role,
             discovered: self.discovered.as_ref(),
+            discovery_stale: self.discovery_stale,
         }
     }
 }
@@ -535,6 +537,7 @@ struct ModelSelection<'a> {
     role: ModelRole,
     /// Ollama discovery entry used to enrich unknown models.
     discovered: Option<&'a DiscoveredModel>,
+    discovery_stale: bool,
 }
 
 /// Role known from configuration alone: the default backend's model and a
@@ -599,6 +602,7 @@ async fn resolve_chat_target(
             model,
             role: ModelRole::Generation,
             discovered: None,
+            discovery_stale: false,
         });
     };
 
@@ -651,6 +655,7 @@ async fn resolve_chat_target(
         model: parsed.model,
         role,
         discovered,
+        discovery_stale: false,
     })
 }
 
@@ -1442,7 +1447,7 @@ impl std::fmt::Debug for ListChatModelsResponse {
 ///
 /// `context_window` is resolved from operator config
 /// (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported runtime context from the
-/// provider's `/models` response (fetched best-effort through the outbound
+/// provider's `/models` response or Ollama `/api/tags` details (fetched through the outbound
 /// destination policy and cached), then the model profile registry, then an
 /// estimate from a provider-reported training maximum, then a heuristic default
 /// (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
@@ -1523,6 +1528,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                     model,
                     role: ModelRole::Generation,
                     discovered: None,
+                    discovery_stale: false,
                 },
             )
             .await
@@ -1534,7 +1540,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
     let mut default_slug = provider_registry.chat_slug(default_provider, &default_model);
 
     if let Some(discovered) = discovered.as_ref() {
-        for m in &discovered.models {
+        for m in &discovered.result.models {
             // Use the same role for filtering and metadata.
             let role = runtime.ollama_role(m);
             let key = ollama_model_key(&m.name);
@@ -1550,6 +1556,7 @@ async fn build_chat_model_list(state: &AppState, runtime: &ChatRuntimeSnapshot) 
                     model: &m.name,
                     role,
                     discovered: Some(m),
+                    discovery_stale: discovered.stale,
                 },
             )
             .await;
@@ -1679,13 +1686,12 @@ async fn ollama_catalog_cached(
     state: &AppState,
     registry: &ProviderRegistry,
     wait: Duration,
-) -> Option<Arc<matric_inference::discovery::DiscoveryResult>> {
+) -> Option<DiscoverySnapshot> {
     let (key, fetcher) = ollama_cache_handle(state, registry);
     state
         .ollama_discovery_cache
         .lookup(&key, fetcher, wait)
         .await
-        .map(|snapshot| snapshot.result)
 }
 
 /// Fill the default Ollama target's discovery entry from the shared cache.
@@ -1701,17 +1707,15 @@ fn enrich_default_target_from_cache(
         return;
     }
     let (key, fetcher) = ollama_cache_handle(state, registry);
-    target.discovered = state
-        .ollama_discovery_cache
-        .peek(&key, fetcher)
-        .and_then(|snapshot| {
-            snapshot
-                .result
-                .models
-                .iter()
-                .find(|m| ollama_model_key(&m.name) == ollama_model_key(&target.model))
-                .cloned()
-        });
+    if let Some(snapshot) = state.ollama_discovery_cache.peek(&key, fetcher) {
+        target.discovered = snapshot
+            .result
+            .models
+            .iter()
+            .find(|m| ollama_model_key(&m.name) == ollama_model_key(&target.model))
+            .cloned();
+        target.discovery_stale = snapshot.stale;
+    }
 }
 
 /// Provider-reported context for `model`, via the shared catalog.
@@ -1766,7 +1770,12 @@ async fn resolved_model_info(
         .registry
         .chat_slug(selection.provider_id, selection.model);
     let (reported, stale) = if selection.provider_id == "ollama" {
-        (ProviderContextReport::default(), false)
+        let reported = selection
+            .discovered
+            .and_then(|m| m.context_window)
+            .map(ProviderContextReport::runtime)
+            .unwrap_or_default();
+        (reported, selection.discovery_stale)
     } else {
         match selection.registry.get_provider(selection.provider_id) {
             Some(provider) => {

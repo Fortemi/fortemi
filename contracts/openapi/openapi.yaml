@@ -1661,7 +1661,7 @@ paths:
 
         `context_window` is resolved from operator config
         (`MATRIC_CHAT_CONTEXT_WINDOWS`), then provider-reported runtime context from the
-        provider's `/models` response (fetched best-effort through the outbound
+        provider's `/models` response or Ollama `/api/tags` details (fetched through the outbound
         destination policy and cached), then the model profile registry, then an
         estimate from a provider-reported training maximum, then a heuristic default
         (`MATRIC_CHAT_DEFAULT_CONTEXT_WINDOW`, 8192). It is never 0 for a chat model;
