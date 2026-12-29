@@ -203,27 +203,32 @@ impl ContextWindowConfig {
 
     /// Look up an explicit override for `model` on `provider`.
     pub fn override_for(&self, provider: &str, model: &str) -> Option<usize> {
-        let lookup = |name: &str| {
-            self.overrides
-                .get(&format!("{provider}:{name}"))
-                .or_else(|| self.overrides.get(name))
-                .copied()
-        };
-        // Prefer both exact keys before trying Ollama's alternate spelling.
-        lookup(model).or_else(|| {
-            if provider != "ollama" || self.overrides.is_empty() {
-                return None;
-            }
+        if self.overrides.is_empty() {
+            return None;
+        }
+        let qualified = |name: &str| self.overrides.get(&format!("{provider}:{name}"));
+        if let Some(&tokens) = qualified(model) {
+            return Some(tokens);
+        }
+
+        let tagged;
+        let alias = if provider == "ollama" {
             let base = ollama_model_key(model);
             if base != model {
-                return lookup(base);
+                Some(base)
+            } else {
+                tagged = format!("{model}:latest");
+                (ollama_model_key(&tagged) == model).then_some(tagged.as_str())
             }
-            let tagged = format!("{model}:latest");
-            if ollama_model_key(&tagged) == model {
-                return lookup(&tagged);
-            }
+        } else {
             None
-        })
+        };
+
+        alias
+            .and_then(qualified)
+            .or_else(|| self.overrides.get(model))
+            .or_else(|| alias.and_then(|name| self.overrides.get(name)))
+            .copied()
     }
 
     /// The fallback window for generation models.
@@ -615,6 +620,15 @@ mod tests {
             ContextWindowConfig::parse(Some("ollama:local=4096,ollama:local:latest=8192"), None);
         assert_eq!(cfg.override_for("ollama", "local"), Some(4096));
         assert_eq!(cfg.override_for("ollama", "local:latest"), Some(8192));
+    }
+
+    #[test]
+    fn ollama_qualified_alias_beats_bare_exact_model() {
+        let cfg = ContextWindowConfig::parse(Some("ollama:local=4096,local:latest=8192"), None);
+        assert_eq!(cfg.override_for("ollama", "local:latest"), Some(4096));
+
+        let cfg = ContextWindowConfig::parse(Some("ollama:local:latest=4096,local=8192"), None);
+        assert_eq!(cfg.override_for("ollama", "local"), Some(4096));
     }
 
     #[test]
