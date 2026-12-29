@@ -14,7 +14,7 @@ if grep -qE -- '(^|[[:space:]])(-v|--volume|--mount)[[:space:]=]' "${BASH_SOURCE
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-KEYCLOAK_IMAGE="quay.io/keycloak/keycloak:26.7.3@sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54"
+KEYCLOAK_IMAGE="quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406"
 TESTDB_IMAGE="${TESTDB_IMAGE:-matric-testdb:local}"
 RUN_ID="keycloak-it-${CI_RESOURCE_SCOPE:-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}-${CI_RESOURCE_ATTEMPT:-1}-$$-$(date +%s)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/fortemi-keycloak.XXXXXX")"

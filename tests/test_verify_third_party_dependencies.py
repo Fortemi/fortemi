@@ -268,7 +268,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
         with self.fixture_root() as root:
             script = root / "scripts/test-keycloak-reference-realm.sh"
             script.write_text(script.read_text().replace(
-                "sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54",
+                "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
                 "sha256:" + "a" * 64,
             ))
             errors = MODULE.verify(root, today=TODAY)

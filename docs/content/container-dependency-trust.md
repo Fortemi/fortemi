@@ -588,3 +588,83 @@ and resolution only. For future updates repeat the signature, index and file
 checks and update the manifest and both Dockerfiles together. Roll back
 to the prior reviewed image if acceptance fails. Keep the PostgreSQL and
 PostGIS upgrade coordinated under #1344.
+
+## Keycloak reference-realm source candidate review 2026-12-15
+
+Fortemi #1364 replaces the CI-only `26.7.3` pin with
+`quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406`
+as a source candidate. The initial review took place on **2026-12-15**. The
+30-day cadence and existing privilege, mirror and rollback policies remain.
+The earlier review above remains historical evidence.
+
+The supplied upstream review reports public read-only checks on 2026-12-15 UTC against
+[Quay](https://quay.io/repository/keycloak/keycloak) by tag and immutable digest:
+raw index bytes and SHA-256 matched, tag metadata agreed, and linux/amd64 and
+linux/arm64 descriptors were present. The first direct digest request returned
+HTTP 404; a later read-only direct lookup succeeded with identical bytes.
+This does not establish uninterrupted availability. The supplied
+[GitHub release-list](https://github.com/keycloak/keycloak/releases) review
+identified [26.8.2](https://github.com/keycloak/keycloak/releases/tag/26.8.2)
+as the newest non-prerelease and reported upstream security fixes.
+The supplied index is copied byte-for-byte with its scoped receipt under
+`docs/evidence/container-dependency-review-20261215/`; local inspection checked its
+raw hash and descriptors without network requests.
+
+Advisory metadata is concern-only: GHSA-xpwp-2pcm-8xq3 / CVE-2026-90997 lists
+the old `26.7.3` version in an affected range. GHSA-f8m4-v488-rmrm /
+CVE-2026-16443 includes a suspicious `< 26.37.1` range that numerically includes
+the candidate; its interpretation remains unresolved. Missing patched-version
+fields and this snapshot cannot establish vulnerability freedom. Index identity
+does not establish layer contents, signature verification or runtime compatibility.
+
+The December 15 source review did not include builds or tests. Its original
+receipt records the outstanding runtime and independent review requirements.
+
+## Keycloak 26.8.2 runtime verification 2026-12-29
+
+For #1364, both [the Quay tag](https://quay.io/v2/keycloak/keycloak/manifests/26.8.2)
+and [the immutable digest](https://quay.io/v2/keycloak/keycloak/manifests/sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406)
+returned the same 2,364 bytes as the December 15 OCI index. Docker pulled that
+digest and reported version 26.8.2 on linux/amd64. The CI-only inventory
+review dated 2026-12-29 is valid through 2027-01-28 on the 30-day cadence.
+
+The static realm check and eight unit tests passed. The self-test rejected
+all 29 invalid fixtures. On `noodle`, the following command exited 0 using
+the shipped realm, claim policy and locally built test database.
+
+```sh
+TMPDIR=/var/tmp/fortemi-rm CARGO_TARGET_DIR=/var/tmp/fortemi-rm/cargo-target bash scripts/test-keycloak-reference-realm.sh
+```
+
+The harness reports setup separately from its 21 cases.
+
+```text
+[keycloak-it] PASS: verified TLS, unmodified realm import, users and service setup
+[keycloak-it] PASS: JWKS contains non-signing key
+[keycloak-it] PASS: public protected-resource metadata /
+[keycloak-it] PASS: public protected-resource metadata /mcp
+[keycloak-it] PASS: public 404 /.well-known/oauth-authorization-server
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/unknown
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/mcp%2F
+[keycloak-it] PASS: public 404 /.well-known/oauth-protected-resource/mcp/
+[keycloak-it] PASS: MCP public protected-resource metadata
+[keycloak-it] PASS: MCP external mode authorization-server metadata 404
+[keycloak-it] PASS: MCP unauthenticated POST metadata challenge
+[keycloak-it] PASS: claude-code tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: claude-code tester /me role mapping and ceiling
+[keycloak-it] PASS: claude-code tester MCP initialize
+[keycloak-it] PASS: fortemi-cli tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: fortemi-cli tester /me role mapping and ceiling
+[keycloak-it] PASS: fortemi-cli admin-tester PKCE advertised scopes + audiences
+[keycloak-it] PASS: fortemi-cli admin-tester /me role mapping and ceiling
+[keycloak-it] PASS: service client credentials + audience
+[keycloak-it] PASS: service /me kind and scopes
+[keycloak-it] PASS: service MCP insufficient_scope
+[keycloak-it] PASS: no tokens/passwords/client secrets in API, MCP or script output
+[keycloak-it] 21 passed, 0 failed
+[keycloak-it] PASS: Keycloak reference realm
+```
+
+This receipt covers local linux/amd64 compatibility. Independent review,
+hosted CI and comprehensive Tests remain pending. The advisory questions
+from the December 15 review remain open.

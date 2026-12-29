@@ -56,8 +56,12 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
   Both builds now install SHA-256-locked PostGIS artifacts. The PGDG archive
   exception is retired. See `docs/content/container-dependency-trust.md` for
   evidence and urgent security follow-up.
-- [!] The Keycloak review (#1364) remains open. The tables below preserve
-  the pre-change baseline.
+- [x] #1364 verified the Keycloak 26.8.2 digest and passed setup and all
+  21 reference-realm cases on linux/amd64. The trust document records the
+  exact command and case list.
+- [~] Both verifiers returned zero errors on 2026-12-29. The combined branch
+  passed 47 policy tests and the local Docker bundle exposure workflow step.
+  Independent review, delivery and hosted CI remain open.
 
 Run both checks in the **Check Docker bundle exposure policy** step of
 `.gitea/workflows/ci-builder.yaml` independently. The first failure can hide
@@ -75,7 +79,7 @@ Baseline indices refer to `docker/third-party-dependencies.json` and, for
 
 | Last valid day | First failing day | Records | Required action |
 | --- | --- | --- | --- |
-| 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Review the image last checked 2026-11-13 (30 days). |
+| 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Reviewed 26.8.2 under #1364 on 2026-12-29 (30 days). |
 | 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Retired under #1365. The new artifact lock has a 90-day review cadence. |
 | 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Reviewed under #1383. |
 | 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Retired under #1383. The coordinated upgrade remains under #1344. |
@@ -90,7 +94,7 @@ and `llamacpp-server`.
 
 **Recovery steps**
 
-1. Address the remaining failures and the entire December 28 cohort together.
+1. Review all 12 image pins and both sidecar locks again by 2027-01-28.
    Record evidence for each completed review before changing review dates.
 2. Both feed exceptions are retired. Joe must explicitly approve any new exception with
    rationale, owner and new expiry. A review does not renew an exception.
@@ -1083,6 +1087,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+
+- 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
 
 - 2026-12-29 — #1383 resolved 15 dependency review failures and verified PostGIS 3.6.4 on PostgreSQL 18.4 in the amd64 test database.
 
