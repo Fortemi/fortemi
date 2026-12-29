@@ -1777,7 +1777,7 @@ pub async fn update_inference_config(
     let pending_ollama = if let Some(partial) = &req.ollama {
         match runtime::prepare_ollama_update(&state, &mut merged, partial, params.validate).await {
             Ok(backend) => Some(backend),
-            Err(response) => return response,
+            Err(response) => return *response,
         }
     } else {
         None
