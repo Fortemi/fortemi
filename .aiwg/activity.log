@@ -19,3 +19,4 @@
 ## [2026-12-29 08:13] update | roadmap: advanced #1356 — synthetic evidence manifest, verifier and runbook. Seven offline tests passed. Authorized readback pending.
 ## [2026-12-29 08:16] update | roadmap: advanced #1355 — suite isolation passed locally. Three live cells and audit pending. v2026.11.3 remains NO-GO.
 ## [2026-12-29 14:49] update | roadmap: advanced #1347 — verified Ollama tag limits and llama.cpp and OpenAI fallbacks. All 105 chat tests passed.
+## [2026-12-29 17:02] update | roadmap: advanced #1336, #1337 — package and private pull checks passed. Approval and release gates remain open.

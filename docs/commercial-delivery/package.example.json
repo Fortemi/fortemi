@@ -1,0 +1,80 @@
+{
+  "format": "fortemi-commercial-plan/v1",
+  "fixtureOnly": true,
+  "chart": {
+    "name": "fortemi-suite",
+    "version": "0.1.0-preview.1",
+    "archiveDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "images": {
+    "core": {
+      "registry": "regional.example.invalid",
+      "repository": "seller/core-hosted",
+      "tag": "0.1.0-preview.1",
+      "digest": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    "mcp": {
+      "registry": "regional.example.invalid",
+      "repository": "seller/mcp",
+      "tag": "0.1.0-preview.1",
+      "digest": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    },
+    "hotm": {
+      "registry": "regional.example.invalid",
+      "repository": "seller/hotm-ui",
+      "tag": "0.1.0-preview.1",
+      "digest": "sha256:3333333333333333333333333333333333333333333333333333333333333333"
+    },
+    "webAuth": {
+      "registry": "regional.example.invalid",
+      "repository": "seller/web-auth",
+      "tag": "0.1.0-preview.1",
+      "digest": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
+    }
+  },
+  "workloads": {
+    "api": "core",
+    "worker": "core",
+    "migrate": "core",
+    "mcp": "mcp",
+    "stageAssets": "hotm",
+    "bff": "webAuth"
+  },
+  "platforms": ["linux/amd64", "linux/arm64"],
+  "coreValues": {
+    "env": {
+      "ISSUER_URL": "https://id.example.invalid/realms/example",
+      "FORTEMI_AUTH_AUDIENCE": "fortemi-api"
+    },
+    "extraEnv": [
+      {
+        "name": "FORTEMI_AWS_KMS_KEY_ID",
+        "valueFrom": {
+          "secretKeyRef": {"name": "fortemi-kms", "key": "FORTEMI_AWS_KMS_KEY_ID"}
+        }
+      }
+    ],
+    "mcp": {"baseUrl": "https://memory.example.invalid/mcp"}
+  },
+  "bffValues": {
+    "origin": "https://memory.example.invalid",
+    "configMapName": "web-auth-config",
+    "trustConfigMapName": "web-auth-trust",
+    "runtimeSecretName": "web-auth-runtime-secrets",
+    "sessionBackend": "postgres"
+  },
+  "entitlement": {"provider": "license-manager", "dimension": "deployment", "quantity": 1},
+  "privateDelivery": {
+    "registry": "private.example.invalid",
+    "imagePullSecrets": [{"name": "buyer-registry-reader"}],
+    "entitlement": {"provider": "signed-grant", "existingSecret": "buyer-license"}
+  },
+  "qualification": {
+    "profile": "hotm",
+    "packetDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "evidenceIndexDigest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "checkAt": "2000-01-01T00:00:00Z",
+    "refreshBefore": "2000-01-05T00:00:00Z",
+    "validUntilCeiling": "2000-01-08T00:00:00Z"
+  }
+}
