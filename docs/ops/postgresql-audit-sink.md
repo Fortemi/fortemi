@@ -56,3 +56,9 @@ Runtime selection can be rolled back to CE `TracingSink` without deleting
 stored rows. Do not drop or rewrite `audit_event` during an incident. Preserve
 the table and WAL for investigation, remove runtime selection separately, and
 record the durability gap for the affected interval.
+
+## Synthetic custody drill
+
+Use the [offline acquisition and custody rehearsal](dfir-custody-rehearsal.md)
+to exercise scoped export and verify copies in a disposable cluster. It
+requires no deployed service or existing database.
