@@ -11,3 +11,4 @@
 ## [2026-12-29 05:06] update | roadmap: #1383 reviewed 11 images and 2 locks, retired the PGDG archive feed and verified amd64 PostGIS startup.
 ## [2026-12-29 05:14] update | roadmap: advanced #1364 — Keycloak 26.8.2 passed 21 cases. Both verifiers passed with #1365 and #1383.
 ## [2026-12-29 06:40] update | roadmap: #1391 integrated #1390 locally. Both verifiers, 59 tests and Compose checks passed. Hosted CI pending.
+## [2026-12-29 08:37] update | roadmap: advanced #1405 — Updated the OpenAPI checksum. Receipt passed locally and check-file rejected drift.
