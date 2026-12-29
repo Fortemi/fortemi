@@ -470,11 +470,12 @@ async fn prepare_lexical(
     // Candidate admission: union of per-table index-backed id sets keyed by
     // (tenant_id, note_id); only that set is joined, ranked and projected.
     let path = scope.admission.unwrap_or_else(active_path);
+    let indexed_units = path == AdmissionPath::Function
+        && matches!(strategy, LexicalStrategy::English | LexicalStrategy::Simple)
+        && scope.lexical_constraint.is_none();
     let matching = if scope.lexical_constraint.is_some() {
         "TRUE".to_string()
-    } else if path == AdmissionPath::Function
-        && matches!(strategy, LexicalStrategy::English | LexicalStrategy::Simple)
-    {
+    } else if indexed_units {
         // RLS-safe admission: ids come from the SECURITY DEFINER function
         // (tenant and schema enforced inside); the outer statement keeps RLS on
         // and filters on the leakproof `uuid = ANY(...)`.
@@ -517,7 +518,17 @@ async fn prepare_lexical(
         LexicalStrategy::Simple => format!("SELECT max(ts_rank(v.tsv, $1::tsquery)) FROM attachment a CROSS JOIN LATERAL (SELECT to_tsvector('public.matric_simple', a.extracted_text) AS tsv OFFSET 0) v WHERE {attachment_scope} AND v.tsv @@ $1::tsquery"),
         _ => format!("SELECT max({attachment_score}) FROM attachment a WHERE {attachment_scope} AND ({attachment_match})"),
     };
-    let score = format!("GREATEST(({score})::real, COALESCE(({attachment_rank}), 0.0))");
+    // A common body term can admit thousands of notes. Use an uncorrelated
+    // index lookup to avoid fetching and tokenizing their unrelated attachments
+    // during ranking. Keep the original per-note maximum for actual matches.
+    let attachment_rank = if indexed_units {
+        let config = analyzer(strategy);
+        let cap = scope.admission_cap.unwrap_or(ADMISSION_CAP);
+        format!("CASE WHEN n.id IN (SELECT f.note_id FROM public.fts_admit_note_ids($1::tsquery, '{config}', current_schema()::text, ARRAY['attachment']::text[], {cap}) f) THEN ({attachment_rank}) END")
+    } else {
+        format!("({attachment_rank})")
+    };
+    let score = format!("GREATEST(({score})::real, COALESCE({attachment_rank}, 0.0))");
     let (evidence, evidence_params) = crate::search_evidence_projection::projection(
         &units,
         scope.metadata.as_ref(),

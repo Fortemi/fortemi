@@ -970,6 +970,49 @@ async fn seed_scale(pool: &PgPool) {
     }
 }
 
+/// #1348: count actual scans instead of imposing a machine-dependent time limit.
+/// All 40k bodies match "pointer", none of their attachments do.
+#[sqlx::test(migrations = false)]
+async fn limit_one_does_not_probe_attachments_per_body_match(pool: PgPool) {
+    let _db = migrated(&pool).await;
+    seed_scale(&pool).await;
+    let role = runtime_role(&pool, true).await;
+    for (query, expected) in [("zzqxnonexistentterm", 0), ("pointer", 1)] {
+        let mut tx = pool.begin().await.unwrap();
+        use_tenant(&mut tx, TENANT_A).await;
+        sqlx::query(&format!("SET LOCAL ROLE {role}"))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let hits = lexical_on_connection(
+            &mut tx,
+            query,
+            1,
+            LexicalStrategy::English,
+            &SearchCandidateScope {
+                admission: Some(AdmissionPath::Function),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), expected);
+        let scans: i64 = sqlx::query_scalar(
+            "SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables WHERE relid = 'attachment'::regclass",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        // Admission, attachment membership and evidence for at most one hit.
+        assert!(
+            (1..=4).contains(&scans),
+            "{query}: {scans} attachment scans"
+        );
+        tx.rollback().await.unwrap();
+    }
+    drop_role(&pool, &role).await;
+}
+
 async fn explain(
     tx: &mut PgConnection,
     query: &str,
