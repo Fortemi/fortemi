@@ -52,9 +52,19 @@ class ThirdPartyDependencyTests(unittest.TestCase):
         """Check the current inventory against its fixed review date."""
         self.assertEqual(MODULE.verify(ROOT, today=FIXTURE_DATE), [])
 
+    def test_shipped_node_runtime_matches_digest_manifest(self) -> None:
+        tag = "node:24-bookworm-slim"
+        rows = (ROOT / "ci/digests.txt").read_text(encoding="utf-8").splitlines()
+        pins = [row.split()[2] for row in rows if row.split()[:2] == ["container", tag]]
+        self.assertEqual(len(pins), 1)
+        for filename in ("Dockerfile.bundle", "Dockerfile.mcp"):
+            with self.subTest(filename=filename):
+                sources = MODULE.FROM.findall((ROOT / filename).read_text(encoding="utf-8"))
+                self.assertEqual([ref for ref in sources if ref.startswith("node:")], [f"{tag}@{pins[0]}"])
+
     def test_node_ci_pins_match_review_and_local_version(self) -> None:
         images = json.loads((ROOT / MODULE.MANIFEST).read_text())["images"]
-        reviewed = {image["immutable_reference"] for image in images if image["role"] == "ci-only"}
+        reviewed = {image["immutable_reference"]: image for image in images}
         version = (ROOT / ".nvmrc").read_text().strip()
         self.assertRegex(version, r"^24\.\d+\.\d+$")
         rows = [line.split() for line in (ROOT / "ci/digests.txt").read_text().splitlines()]
@@ -62,7 +72,12 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             tag = f"node:24{suffix}"
             [pin] = [row for row in rows if row[:2] == ["container", tag]]
             self.assertEqual(pin[3], version + suffix)
-            self.assertIn(f"{tag}@{pin[2]}", reviewed)
+            image = reviewed[f"{tag}@{pin[2]}"]
+            if suffix:
+                self.assertEqual(image["role"], "runtime-and-ci-builder")
+                self.assertCountEqual(image["surfaces"], ["Dockerfile.bundle", "Dockerfile.mcp", "build/Dockerfile.builder"])
+            else:
+                self.assertEqual(image["role"], "ci-only")
 
     def test_unreviewed_node_workflow_is_rejected(self) -> None:
         with self.fixture_root() as root:
