@@ -4,7 +4,7 @@
 //! feature, or when the API process has not installed an OpenTelemetry
 //! provider and propagator (export disabled at runtime), they are cheap no-ops.
 //!
-//! Attribute values are always closed vocabularies passed as `&'static str`.
+//! Attribute values use closed vocabularies or numeric bucket indices fixed at startup.
 //! Callers must never pass tenant ids, user ids, note content, raw paths, URLs,
 //! provider error text, or credentials. The metric and attribute names below
 //! are the documented contract in `docs/content/observability.md`.
@@ -34,6 +34,8 @@ pub mod metric_names {
     pub const INFERENCE_DURATION: &str = "fortemi.inference.duration";
     pub const DB_POOL_CONNECTIONS: &str = "fortemi.db.pool.connections";
     pub const DB_POOL_MAX_CONNECTIONS: &str = "fortemi.db.pool.max_connections";
+    pub const RATE_LIMIT_LIMIT: &str = "fortemi.rate_limit.limit";
+    pub const RATE_LIMIT_REMAINING: &str = "fortemi.rate_limit.remaining";
     pub const QUOTA_ADMISSION_DECISIONS: &str = "fortemi.quota.admission.decisions";
     pub const KMS_OPERATIONS: &str = "fortemi.kms.operations";
     pub const KMS_OPERATION_DURATION: &str = "fortemi.kms.operation.duration";
@@ -52,6 +54,7 @@ pub mod attribute_names {
     pub const INFERENCE_PROVIDER: &str = "fortemi.inference.provider";
     pub const OUTCOME: &str = "fortemi.outcome";
     pub const DB_POOL_STATE: &str = "fortemi.db.pool.state";
+    pub const RATE_LIMIT_BUCKET: &str = "fortemi.rate_limit.bucket";
     pub const QUOTA_DECISION: &str = "fortemi.quota.decision";
     pub const KMS_OPERATION: &str = "fortemi.kms.operation";
     pub const KMS_FAILURE_CLASS: &str = "fortemi.kms.failure_class";

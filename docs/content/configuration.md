@@ -299,19 +299,31 @@ See `docs/operations/hosted-user-credentials.md`,
 | Variable | Type | Default | Description |
 |----------|------|---------|-------------|
 | `RATE_LIMIT_ENABLED` | Boolean | `true` | Enable the current process-local API rate limiter. Accepts only `true`, `false`, `1`, or `0`; invalid values fail startup. |
-| `RATE_LIMIT_REQUESTS` | Integer | `100` | Maximum requests per time window. Must be `1..1000000`; parse failures, zero, and overflow fail startup. |
+| `RATE_LIMIT_REQUESTS` | Integer | `100` | Default burst capacity and requests replenished per period. Must be `1..1000000`; parse failures, zero, and overflow fail startup. |
+| `RATE_LIMIT_CLIENT_OVERRIDES` | JSON object | `{}` | Map unique, case-sensitive client IDs (1–256 visible ASCII characters) to integer request counts in `1..1000000`. Invalid entries fail startup. |
 | `RATE_LIMIT_PERIOD_SECS` | Integer | `60` | Rate limit time window in seconds. Must be `1..86400`; parse failures and zero fail startup. |
 | `FORTEMI_QUOTA_REDIS_URL` | Redis URL | None | Required when `FORTEMI_MULTI_TENANT=true`. Hosted startup sends `PING` and fails closed when shared quota state is unavailable. Not used by CE. |
 | `FORTEMI_AUTH_FAILURE_RATE_LIMIT` | Integer | `20` | Authentication failures allowed per client IP per 60 s before the API answers 429 with `Retry-After`, enforced before token verification. `0` disables. Must be `1..10000`. The `Authorization` header value is additionally capped at 8 KiB (larger values receive 431). See [bearer front door](https://git.integrolabs.net/Fortemi/fortemi/src/branch/main/docs/deployment/front-door.md). |
 | `FORTEMI_QUOTA_REQUESTS` | Integer | `600` | Hosted authenticated request limit per fixed window and identity tuple. Must be `1..1000000`. This preview is not a tenant plan or billing limit. |
 | `FORTEMI_QUOTA_WINDOW_SECS` | Integer | `60` | Hosted fixed-window duration in seconds. Must be `1..86400`. |
 
-**Example:**
+For example, give the loader its own burst of 12,000 requests and a sustained
+rate of 20 requests per second. The web client has a separate 600-request
+bucket. All other callers share the 100-request default.
+
 ```bash
 RATE_LIMIT_ENABLED=true
-RATE_LIMIT_REQUESTS=1000
-RATE_LIMIT_PERIOD_SECS=60
+RATE_LIMIT_REQUESTS=100
+RATE_LIMIT_PERIOD_SECS=600
+RATE_LIMIT_CLIENT_OVERRIDES='{"loader":12000,"web-auth":600}'
 ```
+
+Each process starts with full buckets and replenishes them continuously over
+the same period. Matching uses the verified OIDC token's `azp` or the local
+OAuth access token's client ID. Unlisted or missing IDs, API keys, personal
+access tokens, anonymous requests and pre-auth routes use the default bucket.
+The liveness and readiness probes remain exempt. Omit the map or set it to
+`{}` to keep one shared bucket and the original response headers.
 
 Hosted multi-tenant mode ignores the process-local limiter for authenticated
 non-exempt API routes and requires shared Redis admission instead:
@@ -324,9 +336,10 @@ FORTEMI_QUOTA_WINDOW_SECS=60
 ```
 
 The Redis URL may contain credentials and must be injected through the hosted
-secret-management path, not committed to an environment file. Health probes
-are exempt. Hosted `/readyz` checks PostgreSQL, durable audit flush, Redis
-quota health and cached key-provider health; CE readiness checks PostgreSQL only. `/api/v1/rate-limit/status`
+secret-management path, not committed to an environment file. The probes at `/livez`, `/readyz` and
+`/health/live` are exempt. Hosted `/readyz` checks PostgreSQL, durable audit flush, Redis
+quota health and cached key-provider health. CE readiness checks PostgreSQL
+only. In hosted mode, `/api/v1/rate-limit/status`
 reports bounded policy identity and shared-state health metadata without limits,
 credentials, or tenant identifiers. The generic dimension and reservation
 coordinator is implemented and live-Redis tested, but tenant-plan selection and
