@@ -1412,8 +1412,8 @@ if response.status_code == 403:
 
 ## Rate Limiting
 
-The CE limiter is process-wide. API-key-specific limit metadata is not enforced
-by this limiter and must not be treated as tenant or principal isolation.
+The CE limiter shares one bucket per process by default. It ignores API-key
+limit metadata. Keys share the default bucket even with client overrides.
 Hosted multi-tenant mode has a separate Redis-backed preview gate for
 authenticated non-exempt API routes. It uses an opaque key over tenant,
 principal, client, route class, and policy dimensions; it does not expose those
@@ -1427,11 +1427,13 @@ identifiers in response headers.
 
 ### Rate Limit Headers
 
-The CE global rate limiter does **not** emit quota-capacity headers. There are no
-`X-RateLimit-Limit`, `X-RateLimit-Remaining`, or `X-RateLimit-Reset` headers, or
-draft `RateLimit` / `RateLimit-Policy` fields. Its 429 response includes only
-`Retry-After` with a whole-number delay in seconds. Clients cannot read a
-remaining-quota value; wait at least the indicated delay before retrying.
+By default, the CE limiter sends only `Retry-After` on 429 responses.
+With a nonempty `RATE_LIMIT_CLIENT_OVERRIDES` map, the verified OIDC `azp`
+or OAuth client ID selects a separate bucket for each configured client.
+Unknown and anonymous callers share the default. Both admitted and throttled
+requests receive `RateLimit-Policy` and `RateLimit` for their own bucket.
+The client ID stays out of response headers. Wait at least the number of
+seconds in `Retry-After` before retrying.
 
 The hosted preview emits bounded combined `RateLimit` and `RateLimit-Policy`
 draft fields on admitted and denied authenticated routes. A hosted denial also

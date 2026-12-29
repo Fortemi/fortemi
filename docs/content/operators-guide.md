@@ -211,7 +211,10 @@ Container variables (docker-compose.bundle.yml):
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RUST_LOG` | `info` | Logging level |
-| `RATE_LIMIT_ENABLED` | `true` | Process-local rate limiting; accepts only `true`, `false`, `1`, or `0` |
+| `RATE_LIMIT_ENABLED` | `false` | Enable process-local quotas in the bundle with `true` or `1` |
+| `RATE_LIMIT_REQUESTS` | `100` | Requests per period in the shared default bucket |
+| `RATE_LIMIT_PERIOD_SECS` | `60` | Refill period for all buckets in seconds |
+| `RATE_LIMIT_CLIENT_OVERRIDES` | `{}` | JSON map of verified client IDs to separate quotas, e.g. `{"loader":12000}` |
 | `OLLAMA_BASE` | `http://host.docker.internal:11434` | Ollama API endpoint |
 | `OLLAMA_EMBED_MODEL` | `nomic-embed-text` | Embedding model name |
 | `OLLAMA_GEN_MODEL` | `qwen3.5:9b` | Generation model name |

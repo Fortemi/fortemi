@@ -3480,7 +3480,9 @@ GET /api/v1/rate-limit/status
 ```
 
 Returns bounded rate-limit and quota readiness metadata. It does not disclose
-tenant capacity, usage, identities, or Redis connection details.
+tenant capacity, usage, identities, or Redis connection details. With local
+client overrides, the response also includes the caller's `quota` object with
+`limit`, `remaining`, and `period_secs`. The status request counts toward that quota.
 
 **Response:**
 
@@ -3586,28 +3588,34 @@ catalog and the redaction boundary.
 
 ## Rate Limiting
 
-Community Edition uses a single process-local limiter across protected routes
-(there are no per-route tiers). It is configured by environment variables:
+Community Edition shares one process-local bucket by default. The following
+environment variables control how that bucket and any overrides refill.
 
-- `RATE_LIMIT_ENABLED`: enable or disable the current process-local limiter
-- `RATE_LIMIT_REQUESTS`: maximum requests per window
-- `RATE_LIMIT_PERIOD_SECS`: window length in seconds
+- `RATE_LIMIT_ENABLED` enables or disables the process-local limiter.
+- `RATE_LIMIT_REQUESTS` sets the default bucket capacity and refill count.
+- `RATE_LIMIT_PERIOD_SECS` sets the refill period in seconds.
+- `RATE_LIMIT_CLIENT_OVERRIDES` accepts a JSON map of verified `azp` or OAuth client ID to requests per period.
 
-The Community Edition 429 response is `problem+json`
+By default a Community Edition 429 response uses `application/problem+json`
 (`type=https://fortemi.com/problems/rate-limit-exceeded`) and carries only
-`Retry-After` with a whole-number delay in seconds. It does not include
-`X-RateLimit-*`, `RateLimit`, or `RateLimit-Policy` fields. Clients should wait
-at least that delay before retrying and continue to use bounded backoff.
+`Retry-After` as a quota hint, with a whole-number delay in seconds.
+Clients should wait at least that delay before retrying.
+
+With a nonempty override map, admitted and throttled requests also receive
+`RateLimit-Policy` (for example, `"api";q=12000;w=600`) and `RateLimit`
+(for example, `"api";r=11999`). These show the selected bucket's capacity,
+period in seconds and remaining requests after admission. On denial, `r=0`
+and `t` matches `Retry-After`. Unlisted and anonymous callers share the
+default bucket.
 
 Internal hosted mode replaces that limiter for authenticated, non-exempt API
 routes with a Redis-backed fixed-window gate keyed by tenant, principal,
 client, and route class. Hosted startup and readiness fail closed when Redis is
 unavailable. Hosted `429` responses include the combined `RateLimit` and
 `RateLimit-Policy` draft fields plus `Retry-After` when a retry time is known;
-quota-state failure returns `503`. Those fields are not Community Edition
-behavior, and neither profile emits legacy `X-RateLimit-*` compatibility
-headers. Tenant-plan selection, billing limits, and non-request producer
-integration remain unavailable; see ADR-098 and #714.
+quota-state failure returns `503`. Neither profile emits legacy `X-RateLimit-*`
+compatibility headers. ADR-098 and #714 track tenant-plan selection, billing
+limits and non-request producer integration.
 
 ## Versioning
 

@@ -4,8 +4,9 @@ const CURRENT_CE_ENV_VARS = Object.freeze([
   "RATE_LIMIT_ENABLED",
   "RATE_LIMIT_REQUESTS",
   "RATE_LIMIT_PERIOD_SECS",
+  "RATE_LIMIT_CLIENT_OVERRIDES",
 ]);
-const CURRENT_CE_HEADERS = Object.freeze(["Retry-After"]);
+const CURRENT_CE_HEADERS = Object.freeze(["Retry-After", "RateLimit", "RateLimit-Policy"]);
 const CURRENT_HOSTED_HEADERS = Object.freeze(["RateLimit", "RateLimit-Policy"]);
 const LEGACY_HEADERS = Object.freeze([
   "X-RateLimit-*",
@@ -56,6 +57,7 @@ module.exports = {
     "RATE_LIMIT_ENABLED=true",
     "RATE_LIMIT_REQUESTS=100",
     "RATE_LIMIT_PERIOD_SECS=60",
+    "RATE_LIMIT_CLIENT_OVERRIDES={}",
     "Legacy compatibility only: X-RateLimit-Limit",
     "Historical only: RateLimit-Remaining",
     "Current hosted response: RateLimit-Policy and RateLimit",
@@ -74,7 +76,7 @@ module.exports = {
         );
       },
       remediation:
-        "Keep the CE runtime source of truth on RATE_LIMIT_ENABLED, RATE_LIMIT_REQUESTS, and RATE_LIMIT_PERIOD_SECS.",
+        "Keep the CE runtime source of truth on RATE_LIMIT_ENABLED, RATE_LIMIT_REQUESTS, RATE_LIMIT_PERIOD_SECS, and RATE_LIMIT_CLIENT_OVERRIDES.",
     },
     {
       id: "rate-limit-public-api-contract",
@@ -85,6 +87,8 @@ module.exports = {
         return (
           CURRENT_CE_ENV_VARS.every((name) => content.includes(`\`${name}\``)) &&
           /carries only\s+`Retry-After`/.test(content) &&
+          content.includes("With a nonempty override map") &&
+          CURRENT_CE_HEADERS.every((name) => content.includes(`\`${name}\``)) &&
           content.includes("Internal hosted mode") &&
           CURRENT_HOSTED_HEADERS.every((name) => content.includes(`\`${name}\``)) &&
           /Hosted startup and readiness fail closed when Redis is\s+unavailable/.test(
@@ -93,7 +97,7 @@ module.exports = {
         );
       },
       remediation:
-        "Document all three CE env vars and Retry-After-only response separately from the current feature-gated hosted Redis contract.",
+        "Document CE configuration, default Retry-After behavior, optional client quotas and the hosted Redis contract.",
     },
     {
       id: "rate-limit-future-header-contract",
@@ -124,7 +128,7 @@ module.exports = {
         return Boolean(match && !CURRENT_CE_ENV_VARS.includes(match[1]));
       },
       remediation:
-        "Use RATE_LIMIT_ENABLED, RATE_LIMIT_REQUESTS, and RATE_LIMIT_PERIOD_SECS for current CE configuration.",
+        "Use RATE_LIMIT_ENABLED, RATE_LIMIT_REQUESTS, RATE_LIMIT_PERIOD_SECS, and RATE_LIMIT_CLIENT_OVERRIDES for current CE configuration.",
     },
     {
       id: "docs-current-legacy-rate-limit-header",

@@ -8,6 +8,7 @@ mod kms;
 mod attachments_job_gate;
 mod attachments_switch;
 mod audit_policy;
+mod client_rate_limit;
 mod event_scope;
 mod evidence_resolution;
 mod global_rate_quota;
@@ -76,12 +77,7 @@ use axum::{
 };
 use base64::Engine;
 use bigdecimal::BigDecimal;
-#[cfg(test)]
-use governor::Quota;
-use governor::{clock::Clock, RateLimiter};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::num::NonZeroU32;
 use system_compatibility::{build_compatibility_response, CompatibilityResponse};
 #[cfg(test)]
 use system_compatibility::{build_compatibility_response_from_inputs, CompatibilityInputs};
@@ -1310,13 +1306,6 @@ use handlers::{
     TitleGenerationHandler,
 };
 
-/// Global rate limiter type (direct quota, no keyed bucketing for personal server).
-type GlobalRateLimiter = RateLimiter<
-    governor::state::NotKeyed,
-    governor::state::InMemoryState,
-    governor::clock::DefaultClock,
->;
-
 static RTP_AUDIO_FRAMES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static RTP_CODEC_DECODE_FAILURES_TOTAL: AtomicUsize = AtomicUsize::new(0);
 static RTP_OUTBOX_WRITE_FAILURES_TOTAL: AtomicUsize = AtomicUsize::new(0);
@@ -1354,8 +1343,8 @@ struct AppState {
     search: Arc<HybridSearchEngine>,
     /// OAuth2 issuer URL (base URL of the server).
     issuer: String,
-    /// Global rate limiter (None if rate limiting is disabled).
-    rate_limiter: Option<Arc<GlobalRateLimiter>>,
+    /// Process-local default and optional per-client quotas.
+    rate_limiter: Option<Arc<client_rate_limit::RateLimits>>,
     /// Pre-authentication failure budget per client IP (None if disabled).
     auth_failure_limiter: Option<Arc<AuthFailureLimiter>>,
     /// Shared atomic request admission required by hosted multi-instance mode.
@@ -2533,8 +2522,9 @@ struct StartupSecurityConfig {
     call_recording_require_confirmation: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct RateLimitConfig {
+    overrides: client_rate_limit::Overrides,
     enabled: bool,
     requests: u32,
     period_secs: u64,
@@ -2937,7 +2927,11 @@ where
         env("RATE_LIMIT_PERIOD_SECS").as_deref(),
     )?;
 
+    let overrides =
+        client_rate_limit::parse_overrides(env("RATE_LIMIT_CLIENT_OVERRIDES").as_deref())?;
+
     Ok(RateLimitConfig {
+        overrides,
         enabled,
         requests,
         period_secs,
@@ -3778,7 +3772,23 @@ fn parse_allowed_origins_value(origins_str: &str) -> Vec<HeaderValue> {
         .collect()
 }
 
-fn cors_layer(allowed_origins: Vec<HeaderValue>) -> CorsLayer {
+fn cors_layer(allowed_origins: Vec<HeaderValue>, client_quotas: bool) -> CorsLayer {
+    let mut exposed = vec![
+        header::ACCEPT_RANGES,
+        header::CONTENT_RANGE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_DISPOSITION,
+        header::ETAG,
+        header::LOCATION,
+        header::RETRY_AFTER,
+        "x-request-id".parse().unwrap(),
+        "Tus-Resumable".parse().unwrap(),
+        "Upload-Offset".parse().unwrap(),
+    ];
+    if client_quotas {
+        exposed.push(header::HeaderName::from_static("ratelimit"));
+        exposed.push(header::HeaderName::from_static("ratelimit-policy"));
+    }
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed_origins))
         .allow_methods([
@@ -3801,18 +3811,7 @@ fn cors_layer(allowed_origins: Vec<HeaderValue>) -> CorsLayer {
             "Upload-Metadata".parse().unwrap(),
             "Upload-Offset".parse().unwrap(),
         ])
-        .expose_headers([
-            header::ACCEPT_RANGES,
-            header::CONTENT_RANGE,
-            header::CONTENT_LENGTH,
-            header::CONTENT_DISPOSITION,
-            header::ETAG,
-            header::LOCATION,
-            header::RETRY_AFTER,
-            "x-request-id".parse().unwrap(),
-            "Tus-Resumable".parse().unwrap(),
-            "Upload-Offset".parse().unwrap(),
-        ])
+        .expose_headers(exposed)
         .allow_credentials(true)
         .max_age(std::time::Duration::from_secs(
             matric_core::defaults::CORS_MAX_AGE_SECS,
@@ -4135,14 +4134,15 @@ async fn main() -> anyhow::Result<()> {
     };
 
     info!(
-        "Rate limiting: {} ({} requests per {} seconds)",
+        "Rate limiting: {} ({} requests per {} seconds, {} client overrides)",
         if rate_limit_config.enabled {
             "enabled"
         } else {
             "disabled"
         },
         rate_limit_config.requests,
-        rate_limit_config.period_secs
+        rate_limit_config.period_secs,
+        rate_limit_config.overrides.len()
     );
 
     // ADR-094: fail-closed authentication default.
@@ -5113,11 +5113,9 @@ async fn main() -> anyhow::Result<()> {
 
     // Create rate limiter if enabled
     let rate_limiter = if rate_limit_config.enabled {
-        let quota = global_rate_quota::quota_for_requests(
-            rate_limit_config.requests,
-            rate_limit_config.period_secs,
-        )?;
-        Some(Arc::new(RateLimiter::direct(quota)))
+        Some(Arc::new(client_rate_limit::RateLimits::new(
+            rate_limit_config,
+        )?))
     } else {
         None
     };
@@ -6157,7 +6155,13 @@ fn production_router(state: AppState, http_telemetry: otel::HttpTelemetryState) 
         .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer({
             // Issue #462: Secure CORS configuration with origin whitelist
-            cors_layer(parse_allowed_origins())
+            cors_layer(
+                parse_allowed_origins(),
+                state
+                    .rate_limiter
+                    .as_ref()
+                    .is_some_and(|limits| limits.has_overrides()),
+            )
         })
         // Allow up to 2GB uploads for database backups and knowledge shards
         .layer(RequestBodyLimitLayer::new(max_body_size)) // 2 GB
@@ -10155,17 +10159,6 @@ fn rate_limit_rejection_response(wait: std::time::Duration) -> axum::response::R
     response
 }
 
-fn current_rate_limit_rejection(
-    limiter: Option<&GlobalRateLimiter>,
-) -> Option<axum::response::Response> {
-    let limiter = limiter?;
-    let rejection = limiter.check().err()?;
-    let clock = governor::clock::DefaultClock::default();
-    Some(rate_limit_rejection_response(
-        rejection.wait_time_from(clock.now()),
-    ))
-}
-
 async fn rate_limit_middleware(
     State(state): State<AppState>,
     request: axum::extract::Request,
@@ -10180,11 +10173,10 @@ async fn rate_limit_middleware(
         return hosted_quota_response(&state, request, next).await;
     }
 
-    if let Some(response) = current_rate_limit_rejection(state.rate_limiter.as_deref()) {
-        tracing::warn!("Rate limit exceeded");
-        return response;
+    match state.rate_limiter.as_deref() {
+        Some(limits) => limits.admit(request, next).await,
+        None => next.run(request).await,
     }
-    next.run(request).await
 }
 
 async fn hosted_quota_response(
@@ -10416,6 +10408,10 @@ fn append_quota_headers(response: &mut axum::response::Response, decision: &Requ
         decision.policy_id, decision.policy_version
     );
     let state = format!("\"{}\";r={visible_remaining};t={reset}", decision.policy_id);
+    insert_quota_headers(response, policy, state);
+}
+
+fn insert_quota_headers(response: &mut Response, policy: String, state: String) {
     if let (Ok(policy), Ok(state)) = (
         HeaderValue::from_str(&policy),
         HeaderValue::from_str(&state),
@@ -14535,19 +14531,26 @@ fn is_public_incoming_webhook_route(method: &axum::http::Method, path: &str) -> 
 /// Get rate limiting status.
 #[utoipa::path(get, path = "/api/v1/rate-limit/status", tag = "System",
     responses((status = 200, description = "Success")))]
-async fn rate_limit_status(State(state): State<AppState>) -> impl IntoResponse {
+async fn rate_limit_status(
+    State(state): State<AppState>,
+    capacity: Option<Extension<client_rate_limit::Capacity>>,
+) -> impl IntoResponse {
     if let Some(gate) = &state.hosted_quota {
         Json(hosted_rate_limit_status_payload(
             gate.policy(),
             &gate.health(),
         ))
     } else if state.rate_limiter.is_some() {
-        Json(serde_json::json!({
+        let mut payload = serde_json::json!({
             "enabled": true,
             "mode": "community_process_local",
             "shared_state": "not_required",
             "reservation_reconciliation": "not_required",
-        }))
+        });
+        if let Some(Extension(capacity)) = capacity {
+            payload["quota"] = serde_json::json!(capacity);
+        }
+        Json(payload)
     } else {
         Json(serde_json::json!({
             "enabled": false,
@@ -46840,9 +46843,10 @@ mod tests {
     async fn cors_preflight(requested_headers: &str) -> axum::response::Response {
         Router::new()
             .route("/health", get(|| async { StatusCode::OK }))
-            .layer(cors_layer(vec![HeaderValue::from_static(
-                "http://127.0.0.1:1421",
-            )]))
+            .layer(cors_layer(
+                vec![HeaderValue::from_static("http://127.0.0.1:1421")],
+                false,
+            ))
             .oneshot(
                 axum::http::Request::builder()
                     .method(Method::OPTIONS)
@@ -46884,9 +46888,10 @@ mod tests {
                 "/health",
                 get(|| async { (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, "1")]) }),
             )
-            .layer(cors_layer(vec![HeaderValue::from_static(
-                "http://127.0.0.1:1421",
-            )]))
+            .layer(cors_layer(
+                vec![HeaderValue::from_static("http://127.0.0.1:1421")],
+                false,
+            ))
             .oneshot(
                 axum::http::Request::builder()
                     .method(Method::GET)
@@ -46925,44 +46930,6 @@ mod tests {
             )),
             MAX_RATE_LIMIT_PERIOD_SECS
         );
-    }
-
-    #[tokio::test]
-    async fn current_rate_limit_rejection_covers_disabled_allowed_and_denied() {
-        assert!(current_rate_limit_rejection(None).is_none());
-
-        let limiter = RateLimiter::direct(Quota::per_second(
-            NonZeroU32::new(1).expect("non-zero test quota"),
-        ));
-        assert!(current_rate_limit_rejection(Some(&limiter)).is_none());
-
-        let response = current_rate_limit_rejection(Some(&limiter))
-            .expect("second immediate request must be denied");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
-        assert_eq!(
-            response
-                .headers()
-                .get_all(header::RETRY_AFTER)
-                .iter()
-                .count(),
-            1
-        );
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(!response.headers().contains_key("ratelimit"));
-        assert!(!response.headers().contains_key("ratelimit-policy"));
-        assert!(!response.headers().contains_key("x-ratelimit-limit"));
-
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let problem: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(
-            problem["type"],
-            "https://fortemi.com/problems/rate-limit-exceeded"
-        );
-        assert_eq!(problem["status"], 429);
-        assert!(problem.get("retry_after").is_none());
     }
 
     #[test]

@@ -622,6 +622,7 @@ All environment variables are optional unless marked as required. The API reads 
 |----------|---------|-------------|---------|
 | `RATE_LIMIT_ENABLED` | `true` | Enable rate limiting | `false` |
 | `RATE_LIMIT_REQUESTS` | `100` | Max requests per period | `1000` |
+| `RATE_LIMIT_CLIENT_OVERRIDES` | `{}` | Independent requests per period by verified client ID | `{"loader":12000,"web-auth":600}` |
 | `RATE_LIMIT_PERIOD_SECS` | `60` | Rate limit period in seconds | `300` |
 | `FORTEMI_QUOTA_REDIS_URL` | None | Required shared quota store for hosted multi-tenant mode | `redis://quota.internal:6379/0` |
 | `FORTEMI_QUOTA_REQUESTS` | `600` | Hosted request limit per fixed identity window (`1..1000000`) | `1200` |

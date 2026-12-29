@@ -1095,6 +1095,7 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+- 2026-12-29 — #1341 added independent process-local quotas for verified OIDC and OAuth clients, with a shared default, caller-specific headers and OpenTelemetry gauges. The hosted Redis gate remains unchanged.
 - 2026-12-29 — #1347 passed 105 chat tests, including API coverage for `fortemi-chat`, `gpt-6.1-sol`, embedding exclusion and stale Ollama context limits.
 - 2026-12-29 — #1356 added synthetic manifest replay and a fail-closed readiness gate. Seven offline tests passed.
 
