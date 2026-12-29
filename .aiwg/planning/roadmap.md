@@ -1089,6 +1089,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 
 ## Progress log
 
+- 2026-12-29 — #1405 refreshed the stale OpenAPI checksum. The local API export matched the published YAML byte for byte and passed receipt verification. Hosted CI remains pending.
+
 - 2026-12-29 — #1364 passed all 21 Keycloak 26.8.2 cases on noodle. With #1365 and #1383, both dependency checks and the Docker bundle exposure step pass locally. Hosted CI remains pending.
 
 - 2026-12-29 — #1383 resolved 15 dependency review failures and verified PostGIS 3.6.4 on PostgreSQL 18.4 in the amd64 test database.
