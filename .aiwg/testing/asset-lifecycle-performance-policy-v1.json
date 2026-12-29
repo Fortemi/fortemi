@@ -12,7 +12,7 @@
     "maximumCiCorpusBytes": 104857600,
     "maximumSidecarCount": 28,
     "maximumArchiveEntries": 64,
-    "sampleCount": 5,
+    "sampleCount": 20,
     "percentileMethod": "nearest-rank"
   },
   "percentileBudgets": {

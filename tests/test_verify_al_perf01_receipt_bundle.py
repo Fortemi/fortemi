@@ -512,17 +512,17 @@ class VerifyAlPerf01ReceiptBundleTests(unittest.TestCase):
                 (bundle / "observed-percentiles.json").read_text(encoding="utf-8")
             )
 
-            self.assertEqual(receipt["sampleCount"], 5)
+            self.assertEqual(receipt["sampleCount"], 20)
             self.assertEqual(receipt["method"]["name"], "nearest-rank")
             self.assertEqual(
                 receipt["observations"]["uploadMillis"],
                 {
                     "direction": "lower-is-better",
-                    "maximum": 5,
+                    "maximum": 20,
                     "minimum": 1,
-                    "p50": 3,
-                    "p95": 5,
-                    "p99": 5,
+                    "p50": 10,
+                    "p95": 19,
+                    "p99": 20,
                     "unit": "milliseconds",
                 },
             )
@@ -553,16 +553,11 @@ class VerifyAlPerf01ReceiptBundleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             bundle = Path(temp)
             write_valid_bundle(bundle, approved=True)
-            for name in (
-                "repeatability.json",
-                "repeatability.json.repeat-2.json",
-                "repeatability.json.repeat-3.json",
-                "repeatability.json.repeat-4.json",
-                "repeatability.json.repeat-5.json",
-            ):
-                receipt = json.loads((bundle / name).read_text(encoding="utf-8"))
-                receipt["metrics"]["uploadMillis"] = 1001
-                write_json(bundle / name, receipt)
+            path = bundle / "repeatability.json"
+            receipt = json.loads(path.read_text())
+            receipt["metrics"]["uploadMillis"] = 1001
+            receipt["metrics"]["downloadMillis"] = 501
+            write_json(path, receipt)
 
             result = run_verifier(bundle, "--write-manifest")
 
@@ -571,6 +566,31 @@ class VerifyAlPerf01ReceiptBundleTests(unittest.TestCase):
                 "observed-percentiles.json: approved percentile budgets did not pass",
                 result.stderr,
             )
+
+            self.assertIn("uploadMillis.p99: observed=1001 budget=1000", result.stderr)
+            self.assertIn("downloadMillis.p99: observed=501 budget=500", result.stderr)
+            self.assertIn(f"samples={[1001, *range(2, 21)]}", result.stderr)
+            self.assertNotIn("uploadMillis.p95", result.stderr)
+            for path in ("pressure/cpu", "pressure/memory", "pressure/io", "loadavg"):
+                self.assertIn(f"/proc/{path}:", result.stderr)
+
+    def test_p95_tolerates_one_outlier_below_p99_limit_but_fails_on_two(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            bundle = Path(temp)
+            write_valid_bundle(bundle, approved=True, manifest=False)
+            for index in (20, 19):
+                path = bundle / f"repeatability.json.repeat-{index}.json"
+                receipt = json.loads(path.read_text())
+                receipt["metrics"]["uploadMillis"] = 751
+                write_json(path, receipt)
+                result = run_verifier(bundle, "--write-manifest")
+                if index == 20:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("uploadMillis.p95: observed=751 budget=750", result.stderr)
+                    self.assertIn(f"samples={[*range(1, 19), 751, 751]}", result.stderr)
+                    self.assertNotIn("uploadMillis.p99", result.stderr)
 
     def test_statistical_generation_rejects_dirty_source_sample(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -643,10 +663,7 @@ class VerifyAlPerf01ReceiptBundleTests(unittest.TestCase):
                     "max-count-28-sidecars.json",
                     "observed-percentiles.json",
                     "repeatability.json",
-                    "repeatability.json.repeat-2.json",
-                    "repeatability.json.repeat-3.json",
-                    "repeatability.json.repeat-4.json",
-                    "repeatability.json.repeat-5.json",
+                    *sorted(f"repeatability.json.repeat-{i}.json" for i in range(2, 21)),
                     "tus-bounded-memory.json",
                 ],
             )
@@ -654,7 +671,7 @@ class VerifyAlPerf01ReceiptBundleTests(unittest.TestCase):
 
 def write_valid_bundle(bundle: Path, *, approved: bool, manifest: bool = True) -> None:
     write_json(bundle / "default.json", perf_receipt())
-    for sample in range(1, 6):
+    for sample in range(1, 21):
         name = (
             "repeatability.json"
             if sample == 1
