@@ -424,6 +424,12 @@ jobs:
       - name: Prove effective Cargo cache selection
         run: python3 "${CI_SAFETY_TOOLS}/scripts/ci/cargo-cache.py" proof
 
+      - name: Verify release traceability
+        run: |
+          set -euo pipefail
+          python3 -B scripts/ci/verify-release-traceability.py --revision "${CHAIN_SOURCE_SHA:?}"
+          python3 -B -m unittest discover -s tests -p test_verify_release_traceability.py -v
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
