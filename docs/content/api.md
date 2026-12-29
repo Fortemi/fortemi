@@ -3011,18 +3011,20 @@ Synchronous LLM conversation endpoint. Calls the selected generation provider di
 ### Configured generation destinations
 
 Both chat POST endpoints accept a model slug. The operator controls provider
-URLs and credentials. The following generation paths have an explicit exception
-from per-request destination authorization and DNS pinning.
+URLs and credentials. Only two generation paths skip per-request destination
+authorization and DNS pinning.
 
 - Omitting the model reuses the configured default backend.
-- Selecting OpenAI, OpenRouter or llama.cpp by slug uses the registered endpoint
-  through `ProviderRegistry::resolve_generation_boxed`. The OpenAI-compatible
-  client disables redirects and proxies but resolves DNS normally.
+- If a slug selects a non-Ollama default provider,
+  `ProviderRegistry::resolve_generation_parsed` uses the registered endpoint.
+  The client resolves DNS normally and disables redirects and proxies.
 
 Operators must trust these endpoints and their DNS and restrict outbound access
-at the network boundary. This exception does not cover request-supplied URLs.
-Explicit Ollama selection and provider catalog refreshes use a destination
-approved by the outbound policy and a client pinned to the approved addresses.
+at the network boundary. Neither exception covers request-supplied URLs.
+
+For any slug that selects a non-default provider or Ollama (even as the default),
+`approved_chat_backend` authorizes the outbound destination and pins DNS to the
+approved addresses. Provider catalog refreshes apply the same checks and pinning.
 
 ### Send Chat Message
 
