@@ -31,10 +31,10 @@ unsupported platforms, and CPU/CUDA graph mismatches.
 | pgvector PostgreSQL 18 | Bundle/test runtime base | Database files and runtime package sources |
 | Debian, Node, Python, Rust | Runtime/build bases | Files copied into release images or trusted build execution |
 
-The manifest also classifies the Docker Debian package feed used only by the CI
-builder. NodeSource is not a bundle or builder input: Node and npm are copied
-from the reviewed, digest-pinned Docker Official Image instead of adding that
-external repository.
+The verifier also checks the CI builder's Docker CLI and Buildx artifacts in
+`docker/builder-packages.json` against `build/Dockerfile.builder`. Node and npm
+come from the reviewed, digest-pinned Docker Official Image. Neither the bundle
+nor the builder uses NodeSource.
 
 ## Disabled Autoheal
 
@@ -62,6 +62,52 @@ Re-enablement requires a reviewed replacement, restoration of the
 small service block from Git history and its inventory entry, and coordinated
 updates to the installer, preflight, tests, and operator guidance. Docker socket
 access remains root-equivalent host control even with a read-only mount.
+
+## Builder Package Review (2026-12-28)
+
+Fortemi/fortemi#1365 retires `docker-debian-ci`. Its exception expired on
+2026-12-22 without renewal. Fortemi CI maintainers review the four artifacts
+every 90 days. The builder mounts the lock read-only, verifies its SHA-256,
+then checks both local packages against the selected architecture, hashes,
+names and versions before running `dpkg -i`. It adds no Docker APT source or key.
+
+On December 28, `gpgv` verified Docker's [Bookworm InRelease](https://download.docker.com/linux/debian/dists/bookworm/InRelease)
+dated 2026-12-16 21:53:10 UTC. The primary fingerprint in `VALIDSIG` matched
+`9DC858229FC7DD38854AE2D88D81803C0EBFCD88`. Both uncompressed stable indexes
+matched the signed SHA-256 entries. For each exact package version we resolved
+`Filename` against `https://download.docker.com/linux/debian/`, downloaded the
+file and checked its size, SHA-256 and control fields.
+
+| Reviewed input | SHA-256 |
+|---|---|
+| InRelease | `c0fa422a8eefcd3b4b60094fbe895fcc981d322b4e15dba653983cefb7f13ffd` |
+| [amd64 Packages](https://download.docker.com/linux/debian/dists/bookworm/stable/binary-amd64/Packages) | `3cc169020b629ef88275bcfa01c8c52a7c9d475c7831a8612572e903655d782e` |
+| [arm64 Packages](https://download.docker.com/linux/debian/dists/bookworm/stable/binary-arm64/Packages) | `ecaab451c1f1c3b35fa2a4c77ba68c84d81ab4748730a844136f274acc157d3d` |
+| amd64 docker-ce-cli | `23585389cd1f92d7b2a61e0127a93c11011261aadf7fdf83e28a7817bd89e0aa` |
+| arm64 docker-ce-cli | `50c7e64dec8530341f9137613e4b8127c5269f3d45219dcf1a197cd8ef5b8512` |
+| amd64 docker-buildx-plugin | `4c8cea81b803b004e95ab646743a6c5f1d5dae19ff69f7fdced5a32299ce8383` |
+| arm64 docker-buildx-plugin | `26012080cd0b07ffd1cbc57059db87ed4f2388082213800ff234cddbddcd61ca` |
+
+Both indexes retain `docker-ce-cli=5:29.9.3-1~debian.12~bookworm` and
+`docker-buildx-plugin=0.38.1-1~debian.12~bookworm`. Buildx 0.38.1 includes the
+[basename](https://github.com/docker/buildx/security/advisories/GHSA-rghq-x9hf-hc3r)
+and [multi-target](https://github.com/docker/buildx/security/advisories/GHSA-xg6v-cv2h-2w5h)
+Bake fixes. The Bake and rawjson prohibitions remain in force. Docker lists
+further Go and networking updates in [29.10.2](https://docs.docker.com/engine/release-notes/29/#29102).
+Assess these separately before publication. This change preserves the existing
+versions and leaves host tooling and the published builder unchanged.
+
+The local amd64 image reported Docker 29.9.3 and Buildx v0.38.1 with both exact
+versions in the TSV. The identical CLI negotiated API 1.55 with Engine 29.6.2.
+Native arm64 execution remains pending on mutsu.
+
+For updates, repeat signature, index, package and advisory checks. Update
+the lock, its `sha256sum` in the Dockerfile and the two version arguments
+together. Rerun the verifier and qualify both architectures. For rollback,
+select the last qualified builder by immutable digest or restore its reviewed
+lock and Dockerfile together. Recheck `docker --version`, `docker buildx version`
+and `/usr/share/fortemi/builder-third-party-packages.tsv` before use. If an
+artifact disappears, stop the build and keep the expired feed disabled.
 
 ## Builder Feed Review (2026-11-22)
 

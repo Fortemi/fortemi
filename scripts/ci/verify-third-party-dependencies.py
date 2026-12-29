@@ -11,6 +11,10 @@ import sys
 from pathlib import Path
 from typing import Any
 
+# Support both direct execution and loading this script by path in tests.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from builder_packages import LOCK, verify_builder_packages
+
 
 MANIFEST = Path("docker/third-party-dependencies.json")
 DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -266,12 +270,23 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
                 f"expected={sorted(expected)} found={sorted(found)}"
             )
 
+    locks = manifest.get("related_package_lock_manifests")
+    if not isinstance(locks, list) or not any(
+        isinstance(item, dict) and item.get("path") == str(LOCK) for item in locks
+    ):
+        errors.append(f"{MANIFEST}: missing builder lock reference {LOCK}")
+    lock = verify_builder_packages(root, errors)
+    if lock is not None:
+        validate_review(lock, str(LOCK), today, errors)
+
     feed_urls: dict[str, dict[str, Any]] = {}
     for index, item in enumerate(feeds):
         label = f"package_feeds[{index}]"
         if not isinstance(item, dict):
             errors.append(f"{label} must be an object")
             continue
+        if item.get("id") == "docker-debian-ci":
+            errors.append(f"{label}: docker-debian-ci is retired")
         missing = sorted(REQUIRED_FEED_FIELDS - item.keys())
         if missing:
             errors.append(f"{label} missing fields: {', '.join(missing)}")

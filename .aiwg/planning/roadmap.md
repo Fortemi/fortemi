@@ -50,12 +50,14 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
 - [x] Reconcile both checks for December 28 and 29, 2026, for #1364 and #1365.
   The cited `working/audit-remediation-20261204/ROADMAP.md` is absent from
   `origin/main` at `a2cb87bc4028`. This section records the recovery plan.
-- [!] Recovery remains blocked on the reviews and feed decisions below.
+- [x] #1365 replaced the Docker feed with four authenticated amd64/arm64
+  package locks. The local amd64 builder and package inventory passed.
+- [!] Recovery remains blocked on the other reviews and the PGDG decision.
 
 Run both checks in the **Check Docker bundle exposure policy** step of
 `.gitea/workflows/ci-builder.yaml` independently. The first failure can hide
 the second. Running each verifier with its own `today` set to the indicated
-date gave the following results against the unchanged manifests.
+date gave the following baseline at `a2cb87bc4028`, before #1365.
 
 | Date | `verify-third-party-dependencies.py` | `verify-python-sidecar-locks.py` |
 | --- | --- | --- |
@@ -63,13 +65,13 @@ date gave the following results against the unchanged manifests.
 | 2026-12-29 | Exit 1, 12 stale images, one stale feed review and two expired feed exceptions | Exit 1, two stale locks |
 
 The last valid day is inclusive for both review cadence and exception expiry.
-Indices below refer to `docker/third-party-dependencies.json` and, for
+Baseline indices refer to `docker/third-party-dependencies.json` and, for
 `locks`, `docker/python-sidecar-locks.json`.
 
 | Last valid day | First failing day | Records | Required action |
 | --- | --- | --- | --- |
 | 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Review the image last checked 2026-11-13 (30 days). |
-| 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Resolve the expired exception (#1237). The separate 90-day review from 2026-11-22 remains current through 2027-02-20. |
+| 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Retired under #1365. The new artifact lock has a 90-day review cadence. |
 | 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Review all eleven image pins. |
 | 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Review the feed and separately resolve its expired exception (#1345, planned exit #1344). |
 | 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Review both sidecar dependency graphs and lock hashes. |
@@ -83,11 +85,10 @@ and `llamacpp-server`.
 
 **Recovery steps**
 
-1. Address both existing failures and the entire December 28 cohort together.
+1. Address the remaining failures and the entire December 28 cohort together.
    Record evidence for each completed review before changing review dates.
-2. Have Fortemi CI maintainers resolve the Docker feed and Fortemi maintainers
-   resolve PGDG. Retire or replace each exception where possible. Joe must
-   explicitly approve any residual risk or extension for each feed, with
+2. Have Fortemi maintainers resolve PGDG. Retire or replace the exception
+   where possible. Joe must explicitly approve any residual risk or extension with
    rationale, owner and new expiry. A review does not renew an exception.
 3. Before declaring recovery, require both commands to exit zero on the
    actual CI date and rerun the workflow step. A December 28 sidecar pass
@@ -1080,6 +1081,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 ## Progress log
 
 - 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
+
+- 2026-12-28 — #1365 retired the Docker APT exception. Signed Bookworm indexes and all four packages verified. The amd64 image passed locally. Native arm64 and hosted CI remain pending.
 
 - 2026-12-28 — #1367 reconciled both CI checks through December 29. Reviews and exception decisions remain open.
 

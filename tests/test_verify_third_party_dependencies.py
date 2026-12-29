@@ -156,7 +156,9 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest_path = root / MODULE.MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["images"][0]["reviewed_at"] = "2025-01-01"
-            manifest["package_feeds"][0]["exception_expires"] = "2026-07-18"
+            feeds = {feed["id"]: feed for feed in manifest["package_feeds"]}
+            self.assertNotIn("docker-debian-ci", feeds)
+            feeds["pgdg-archive-postgis"]["exception_expires"] = "2026-07-18"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             errors = MODULE.verify(root, today=TODAY)
@@ -164,6 +166,71 @@ class ThirdPartyDependencyTests(unittest.TestCase):
 
             self.assertIn("review is stale", output)
             self.assertIn("exception is expired", output)
+
+    def test_retired_docker_feed_is_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            manifest["package_feeds"].append({"id": "docker-debian-ci"})
+            path.write_text(json.dumps(manifest))
+            errors = MODULE.verify(root, today=TODAY)
+            self.assertIn("docker-debian-ci is retired", "\n".join(errors))
+
+    def test_builder_lock_checksum_drift_is_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            lock = json.loads(path.read_text())
+            artifact = next(a for a in lock["artifacts"] if a["architecture"] == "arm64")
+            artifact["sha256"] = "a" * 64
+            path.write_text(json.dumps(lock, indent=2) + "\n")
+
+            errors = MODULE.verify(root, today=TODAY)
+            self.assertIn("lock or installation drift", "\n".join(errors))
+
+    def test_builder_dockerfile_version_and_checksum_checks_are_required(self) -> None:
+        with self.fixture_root() as root:
+            path = root / "build/Dockerfile.builder"
+            original = path.read_text()
+            for old, new, error in (
+                ("ARG DOCKER_CLI_VERSION=", "ARG DOCKER_CLI_VERSION=6:", "DOCKER_CLI_VERSION"),
+                ("ARG DOCKER_BUILDX_VERSION=", "ARG DOCKER_BUILDX_VERSION=1:", "DOCKER_BUILDX_VERSION"),
+                ('echo "$sha256  $package.deb" | sha256sum -c -', "true", "installation drift"),
+            ):
+                with self.subTest(old=old):
+                    path.write_text(original.replace(old, new))
+                    self.assertIn(error, "\n".join(MODULE.verify(root, today=TODAY)))
+
+    def test_builder_lock_requires_exact_bookworm_artifacts(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            original = path.read_text()
+            for field, value, expected in (
+                ("sha256", "bad", ".sha256 must be"),
+                ("url", "https://example.invalid/a.deb", ".url does not match"),
+                ("version", "9.9.9-1~debian.12~bookworm", ".version does not match"),
+                ("architecture", "ppc64le", "unsupported or duplicate"),
+                ("package", None, "unsupported or duplicate"),
+            ):
+                with self.subTest(field=field):
+                    lock = json.loads(original)
+                    artifact = next(a for a in lock["artifacts"] if a["package"] == "docker-buildx-plugin")
+                    artifact[field] = value
+                    path.write_text(json.dumps(lock))
+                    self.assertIn(expected, "\n".join(MODULE.verify(root, today=TODAY)))
+
+    def test_builder_lock_missing_duplicate_and_stale_are_rejected(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.LOCK
+            lock = json.loads(path.read_text())
+            lock["artifacts"][-1] = lock["artifacts"][0]
+            lock["reviewed_at"] = "2025-01-01"
+            path.write_text(json.dumps(lock))
+            errors = "\n".join(MODULE.verify(root, today=TODAY))
+            self.assertIn("unsupported or duplicate", errors)
+            self.assertIn(f"{MODULE.LOCK}: missing", errors)
+            self.assertIn(f"{MODULE.LOCK} review is stale", errors)
+            path.unlink()
+            self.assertIn("cannot read builder package inputs", "\n".join(MODULE.verify(root, today=TODAY)))
 
     def test_retired_llamacpp_namespace_is_rejected(self) -> None:
         with self.fixture_root() as root:
@@ -201,6 +268,7 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             for image in manifest["images"]
             for surface in image["surfaces"]
         }
+        surfaces.add(str(MODULE.LOCK))
         surfaces.update(feed["surface"] for feed in manifest["package_feeds"])
         for surface in surfaces:
             source = ROOT / surface
