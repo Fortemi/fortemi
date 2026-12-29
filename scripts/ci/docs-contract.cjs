@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 "use strict";
+require("../require-node.cjs");
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");

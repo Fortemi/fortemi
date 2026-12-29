@@ -93,6 +93,7 @@ uuid.workspace = true
 chrono.workspace = true
 
 # Utilities
+tempfile = "3"
 sha2.workspace = true
 hkdf = "0.12"
 hmac = "0.12"
@@ -134,8 +135,7 @@ tree-sitter-typescript = { workspace = true, optional = true }
 
 [dev-dependencies]
 dotenvy.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
-tempfile = "3"
+tokio = { workspace = true, features = ["test-util", "process"] }
 
 [features]
 default = ["tree-sitter"]

@@ -13,7 +13,7 @@ The builder pattern uses a dedicated Docker image containing all build tools:
 │  │  Rust 1.82.0 + rustfmt + clippy   │  │
 │  │  sqlx-cli for migrations          │  │
 │  │  Docker CLI (builds app images)   │  │
-│  │  Node.js 22.x for MCP server      │  │
+│  │  Node.js 24.x for MCP server      │  │
 │  │  PostgreSQL client                │  │
 │  └───────────────────────────────────┘  │
 └─────────────────────────────────────────┘
@@ -82,7 +82,7 @@ build/
 | clippy | (bundled) | Linting |
 | sqlx-cli | 0.8.x | Database migrations |
 | docker-cli | latest | Image building |
-| Node.js | 22.x | MCP server build |
+| Node.js | 24.x | MCP server build |
 | PostgreSQL client | latest | Database operations |
 
 ## CI/CD Integration

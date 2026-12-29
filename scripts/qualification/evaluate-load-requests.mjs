@@ -1,3 +1,4 @@
+import '../require-node.cjs';
 import { LOAD_OPERATIONS, summarizeLoadRequests } from './load-request-summary.mjs';
 export const LOAD_PHASES = Object.freeze(['smoke', 'average', 'stress', 'spike', 'soak']);
 const rules = Object.freeze({

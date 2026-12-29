@@ -4,9 +4,13 @@
   "private": true,
   "description": "Documentation-site build tooling for Fortémi, using the pagenary publisher. Not part of the Rust workspace or the mcp-server package.",
   "license": "BUSL-1.1",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
-    "docs:serve": "pagenary build:tenants fortemi-docs --base auto && pagenary serve",
-    "docs:build": "pagenary build:tenants fortemi-docs --base auto",
+    "test:qualification": "node scripts/require-node.cjs && node --test scripts/qualification/*.test.mjs",
+    "docs:serve": "node scripts/require-node.cjs && pagenary build:tenants fortemi-docs --base auto && pagenary serve",
+    "docs:build": "node scripts/require-node.cjs && pagenary build:tenants fortemi-docs --base auto",
     "docs:check-assets": "node scripts/docs/check-post-asset-links.mjs",
     "docs:contract": "node scripts/ci/docs-contract.cjs --root=.",
     "docs:contract:update-baseline": "node scripts/ci/docs-contract.cjs --root=. --update-baseline",

@@ -161,7 +161,7 @@ Suite NO-GO remains until the executable cross-repository gates pass.
 ## Validation
 
 ```bash
-node --test scripts/qualification/*.test.mjs
+npm run test:qualification
 node scripts/ci/verify-dataset-qualification-graph.mjs
 ```
 

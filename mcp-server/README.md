@@ -4,6 +4,8 @@ MCP (Model Context Protocol) server that exposes the Fortémi API as tools for A
 
 ## Installation
 
+Use Node.js 24+ with npm. Run `nvm install && nvm use` at the repository root to match CI.
+
 ```bash
 cd mcp-server
 npm install

@@ -187,6 +187,7 @@ COPY docker/seed-data /app/seed-data
 COPY docker/bundle-entrypoint.sh /app/entrypoint.sh
 COPY docker/seed-support-archive.sh /app/seed-support-archive.sh
 RUN mkdir -p /app/scripts
+COPY --chmod=0644 scripts/require-node.cjs /app/scripts/require-node.cjs
 COPY scripts/backup.sh /app/scripts/backup.sh
 COPY scripts/pre-migration-recovery.py /app/scripts/pre-migration-recovery.py
 # Restricted checkouts can leave root-owned sources unreadable by postgres.

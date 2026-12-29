@@ -12,6 +12,7 @@
 //
 // Also runs AJV 2020-12 validation if available (from @modelcontextprotocol/sdk deps).
 
+require('../scripts/require-node.cjs');
 const fs = require('fs');
 const path = require('path');
 

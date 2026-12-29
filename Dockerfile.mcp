@@ -24,9 +24,10 @@ LABEL org.opencontainers.image.vendor="fortemi"
 WORKDIR /app/mcp-server
 
 COPY mcp-server/package.json mcp-server/package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --omit=dev && npm cache clean --force && mkdir -p /app/scripts
 
 COPY mcp-server/ ./
+COPY --chmod=0644 scripts/require-node.cjs /app/scripts/require-node.cjs
 # Restricted checkouts can leave root-owned sources unreadable by node.
 RUN find . -name node_modules -prune -o -exec chmod go=rX {} +
 

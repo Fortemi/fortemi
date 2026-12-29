@@ -197,7 +197,7 @@ Use this path only when the user wants to develop on Fortémi itself — modify 
 | Rust toolchain | 1.83+ | `curl https://sh.rustup.rs -sSf \| sh` |
 | PostgreSQL 18 + pgvector | 18.x | OS package manager; ensure `pgvector` extension is available |
 | `sqlx-cli` | latest | `cargo install sqlx-cli --no-default-features --features postgres` |
-| Node.js (for MCP server) | 20+ | `nvm install 20` |
+| Node.js (MCP, docs, validation and tests) | 24+ | `nvm install && nvm use` from the repository root |
 
 Do **not** install Postgres 17 or earlier — the project hard-requires PG 18 (see commit `10d2601`).
 

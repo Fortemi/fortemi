@@ -11,6 +11,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+node "$SCRIPT_DIR/../../scripts/require-node.cjs"
 
 if [ -z "${FORTEMI_API_KEY:-}" ]; then
   echo "ERROR: FORTEMI_API_KEY must be set"

@@ -7,7 +7,11 @@ Thank you for your interest in contributing to Fortémi! This guide covers devel
 ### Prerequisites
 - Rust 1.70+
 - PostgreSQL **18 or later** with pgvector extension — required, not optional. matric-api uses RFC 9562 `uuidv7()` and `uuid_extract_timestamp()` built-ins that ship in PG 18. Older versions are rejected at startup with a clear error pointing at PGDG.
-- Node.js 18+ (for MCP server)
+- Node.js 24+ with npm for MCP tests, validation, load experiments and docs.
+  Run `nvm install && nvm use` from the repository root to match CI, then
+  check `node --version`. Use `npm ci` in each project you work on (root,
+  `mcp-server` or `tests/conformance/pglite`). Run `npm run test:qualification`
+  from the root for the offline load experiment tests.
 
 ### Setup
 ```bash
