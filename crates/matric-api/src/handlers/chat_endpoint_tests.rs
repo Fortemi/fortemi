@@ -1638,3 +1638,96 @@ async fn stream_done_frame_reports_the_canonical_slug_for_a_non_default_provider
     let done = stream_done_frame(&state, None).await;
     assert_eq!(done["model"], "proxy-model");
 }
+
+/// A URL-only config POST must move all three paths, including a warm catalog (#1378).
+#[tokio::test]
+async fn live_ollama_endpoint_update_moves_default_explicit_and_discovery() {
+    use crate::handlers::inference_config::{runtime, PartialOllamaConfig};
+
+    let (old, old_log) = ollama_mock(vec!["old-only:1b"]).await;
+    let (new, new_log) = ollama_mock(vec!["default:1b", "new-only:2b"]).await;
+    let original = provider("ollama", format!("http://{old}"), None, true);
+    let state = state_with(vec![original.clone()], "ollama", "default:1b").await;
+    let (_, before) = list(&state).await;
+    entry(&before, "old-only:1b");
+
+    // Use the POST handler's merge, policy approval and live install. Seed the
+    // registry rebuild with the old environment endpoint, independent of host env.
+    let mut merged = serde_json::json!({
+        "ollama": {"base_url": original.base_url, "generation_model": "default:1b"}
+    });
+    let patch = PartialOllamaConfig {
+        base_url: Some(format!("http://{new}/")),
+        generation_model: None,
+        embedding_model: None,
+    };
+    let backend = runtime::prepare_ollama_update(&state, &mut merged, &patch, false)
+        .await
+        .unwrap();
+    assert_eq!(merged["ollama"]["base_url"], format!("http://{new}/"));
+    assert!(merged["ollama"].get("embedding_model").is_none());
+    let mut registry = ProviderRegistry::new("ollama".to_string());
+    registry.register(original);
+    runtime::install_update(&state, registry, Some(backend));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !ChatRuntimeSnapshot::capture(&state).default_available {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement became ready");
+
+    let (status, listed) = list(&state).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed["default_model"], "default:1b");
+    entry(&listed, "new-only:2b");
+    assert_eq!(new_log.tags_hits.load(Ordering::SeqCst), 2);
+
+    let (status, body) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(new_log.chat_hits.load(Ordering::SeqCst), 1);
+    let (status, body) = sync_post(&state, Some("ollama:new-only:2b")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(new_log.chat_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(old_log.chat_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(old_log.tags_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn live_ollama_override_survives_registry_rebuild_and_preserves_other_default() {
+    use crate::handlers::inference_config::{runtime, PartialOllamaConfig};
+
+    let (llama, llama_log) = openai_mock(vec![("proxy-model", 8192)]).await;
+    let default = provider("llamacpp", format!("http://{llama}/v1"), None, true);
+    let state = state_with(
+        vec![default.clone(), closed_ollama()],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    let rebuild = || {
+        let mut registry = ProviderRegistry::new("llamacpp".to_string());
+        registry.register(default.clone());
+        registry.register(closed_ollama());
+        registry
+    };
+    let (new, log) = ollama_mock(vec!["local:1b"]).await;
+    let mut merged = serde_json::json!({"ollama": {"base_url": format!("http://{new}")}});
+    let patch = PartialOllamaConfig {
+        base_url: None,
+        generation_model: Some("local:1b".to_string()),
+        embedding_model: None,
+    };
+    let backend = runtime::prepare_ollama_update(&state, &mut merged, &patch, true)
+        .await
+        .unwrap();
+    runtime::install_update(&state, rebuild(), Some(backend));
+    runtime::install_update(&state, rebuild(), None);
+
+    let (status, body) = sync_post(&state, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(llama_log.chat_hits.load(Ordering::SeqCst), 1);
+    let (status, body) = sync_post(&state, Some("ollama:local:1b")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+}

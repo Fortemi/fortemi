@@ -1079,6 +1079,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 
 ## Progress log
 
+- 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
+
 - 2026-12-28 — #1367 reconciled both CI checks through December 29. Reviews and exception decisions remain open.
 
 - 2026-10-19 — #1225 / PR #1253: recovered mint-time OIDC client attribution across delegated SSE stream/archive decisions, reconnect and denial; local/API-key and legacy records retain null attribution. Changed-file formatting and seven focused offline cases pass with disposable fixtures. Delivery, exact post-merge main CI and release acceptance remain pending; suite NO-GO is unchanged.
