@@ -16,12 +16,30 @@ SPEC = importlib.util.spec_from_file_location("verify_python_sidecar_locks", SCR
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
-TODAY = dt.date(2026, 7, 19)
+# Historical inventory as of the December 29 review. These tests check
+# validity on that date only. Run the verifier CLI without a clock override
+# for live readiness (including expiry and review cadence).
+FIXTURE_DATE = dt.date(2026, 12, 29)
 
 
 class PythonSidecarLockTests(unittest.TestCase):
-    def test_current_repository_passes(self) -> None:
-        self.assertEqual(MODULE.verify(ROOT, today=TODAY), [])
+    def test_repository_passes_as_of_fixture_date(self) -> None:
+        self.assertEqual(MODULE.verify(ROOT, today=FIXTURE_DATE), [])
+
+    def test_review_date_boundary(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            entries = [manifest["locks"][0]]
+            for offset in (0, 1):
+                with self.subTest(days_after_evaluation=offset):
+                    for entry in entries:
+                        entry["reviewed_at"] = (FIXTURE_DATE + dt.timedelta(days=offset)).isoformat()
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    errors = MODULE.verify(root, today=FIXTURE_DATE)
+                    self.assertEqual(len(errors), offset * len(entries), errors)
+                    for error in errors:
+                        self.assertIn("reviewed_at is in the future", error)
 
     def test_open_ended_direct_requirement_is_rejected(self) -> None:
         with self.fixture_root() as root:
@@ -34,7 +52,7 @@ class PythonSidecarLockTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn(
                 "direct requirement must use an exact == or === version",
@@ -55,7 +73,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "gliner")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("annotated-doc has no SHA-256 hashes", output)
 
@@ -70,7 +88,7 @@ class PythonSidecarLockTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("missing '--require-hashes'", output)
 
@@ -85,7 +103,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "gliner")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("CPU lock contains accelerator packages", output)
 
@@ -101,7 +119,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "pyannote")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("torch and torchaudio versions differ", output)
             self.assertIn("torchaudio must be 2.11.0", output)
@@ -118,7 +136,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "pyannote")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("missing 'torchcodec===0.11.1'", output)
 
@@ -134,7 +152,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_requirements_hash(root, "pyannote")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("requirements.txt: missing 'torchcodec===0.11.1'", output)
 
@@ -150,7 +168,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             item["torchcodec_backend"] = "cu126"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("pyannote TorchCodec backend must be cpu", output)
 
@@ -165,7 +183,7 @@ class PythonSidecarLockTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("missing 'get_all_samples()'", output)
 
@@ -178,7 +196,7 @@ class PythonSidecarLockTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("pyannote must not publish arm64", output)
 
@@ -192,7 +210,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "gliner")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("unreviewed package feed URLs", output)
             self.assertIn("packages.example.invalid", output)
@@ -207,7 +225,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "gliner")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("unsupported lock option '--trusted-host", output)
 
@@ -223,7 +241,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             )
             self.refresh_lock_hash(root, "gliner")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("only SHA-256 hashes are allowed", output)
 
@@ -234,7 +252,7 @@ class PythonSidecarLockTests(unittest.TestCase):
             manifest["locks"][0]["reviewed_at"] = "2025-01-01"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            output = "\n".join(MODULE.verify(root, today=TODAY))
+            output = "\n".join(MODULE.verify(root, today=FIXTURE_DATE))
 
             self.assertIn("review is stale", output)
 

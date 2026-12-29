@@ -1,8 +1,13 @@
 {
   "schema_version": 1,
   "policy_issue": 990,
-  "reviewed_at": "2026-11-28",
+  "reviewed_at": "2026-12-29",
   "related_package_lock_manifests": [
+    {
+      "path": "docker/builder-packages.json",
+      "owner_issue": 1365,
+      "scope": "Docker CLI and Buildx Bookworm packages for amd64 and arm64 CI builders"
+    },
     {
       "path": "docker/python-sidecar-locks.json",
       "owner_issue": 1076,
@@ -27,7 +32,7 @@
         "Dockerfile.bundle",
         "build/Dockerfile.kms-qualification"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild all affected Fortemi images.",
       "mirror_policy": "Mirror the exact tag and multi-architecture digest; builds must retain @sha256 verification."
@@ -48,7 +53,7 @@
         "Dockerfile",
         "build/Dockerfile.kms-qualification"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild the API image.",
       "mirror_policy": "Mirror the exact tag and multi-architecture digest; builds must retain @sha256 verification."
@@ -70,7 +75,7 @@
         "Dockerfile.bundle",
         "build/Dockerfile.testdb"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest after verifying PostgreSQL data-directory compatibility.",
       "mirror_policy": "Mirror the multi-architecture manifest and preserve the reviewed digest in build inputs."
@@ -92,7 +97,7 @@
         "Dockerfile.mcp",
         "build/Dockerfile.builder"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed Node image digest and rebuild bundle/builder images.",
       "mirror_policy": "Mirror the exact digest; copied Node/npm files must originate from the reviewed image."
@@ -113,7 +118,7 @@
       "surfaces": [
         "build/Dockerfile.builder"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior builder digest and rebuild the internal builder image.",
       "mirror_policy": "Internal registry mirrors must preserve the reviewed upstream digest in provenance."
@@ -135,7 +140,7 @@
         "build/gliner/Dockerfile",
         "build/pyannote/Dockerfile"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rebuild both sidecar image families.",
       "mirror_policy": "Mirror the multi-architecture digest and retain it in each sidecar Dockerfile."
@@ -155,7 +160,7 @@
       "surfaces": [
         "docker-compose.bundle.yml"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest; Redis cache data may be discarded and rebuilt.",
       "mirror_policy": "Set FORTEMI_REDIS_IMAGE to a mirrored tag@sha256 reference with the same reviewed content."
@@ -177,7 +182,7 @@
         "docker-compose.bundle.yml",
         "docker-compose.whisper.yml"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest and retain the model cache; verify CUDA compatibility before update.",
       "mirror_policy": "Set FORTEMI_SPEACHES_CUDA_IMAGE to a complete mirrored tag@sha256 reference."
@@ -197,7 +202,7 @@
       "surfaces": [
         "docker-compose.bundle.yml"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest and retain the model cache.",
       "mirror_policy": "Set FORTEMI_SPEACHES_CPU_IMAGE to a complete mirrored tag@sha256 reference."
@@ -218,7 +223,7 @@
       "surfaces": [
         "docker-compose.workstation.yml"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest; preserve the host model directory.",
       "mirror_policy": "Set FORTEMI_WORKSTATION_OLLAMA_IMAGE to a complete approved tag@sha256 reference."
@@ -239,16 +244,16 @@
       "surfaces": [
         "docker-compose.llamacpp.yml"
       ],
-      "reviewed_at": "2026-11-28",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior digest while preserving the operator model directory.",
       "mirror_policy": "Set FORTEMI_LLAMACPP_IMAGE to a complete approved mirror tag@sha256 reference."
     },
     {
       "id": "keycloak-reference-realm",
-      "tag": "quay.io/keycloak/keycloak:26.7.3",
-      "digest": "sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54",
-      "immutable_reference": "quay.io/keycloak/keycloak:26.7.3@sha256:ff4257d0d64efbe99ed1ddfaf07765cc3c36dc7518bf8324d41961327f441c54",
+      "tag": "quay.io/keycloak/keycloak:26.8.2",
+      "digest": "sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
+      "immutable_reference": "quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406",
       "role": "ci-only",
       "privilege_boundary": [
         "private-test-network",
@@ -260,48 +265,13 @@
       "surfaces": [
         "scripts/test-keycloak-reference-realm.sh"
       ],
-      "reviewed_at": "2026-11-13",
+      "reviewed_at": "2026-12-29",
       "update_cadence_days": 30,
       "rollback": "Restore the prior reviewed digest and rerun the reference-realm case matrix.",
       "mirror_policy": "Mirror the exact tag and digest; the test must retain @sha256 verification."
     }
   ],
-  "package_feeds": [
-    {
-      "id": "docker-debian-ci",
-      "url": "https://download.docker.com/linux/debian",
-      "role": "ci-only-docker-cli",
-      "surface": "build/Dockerfile.builder",
-      "verification": "HTTPS plus apt signed-by keyring",
-      "key_fingerprint": "9DC858229FC7DD38854AE2D88D81803C0EBFCD88",
-      "version_policy": "docker-ce-cli=5:29.9.3-1~debian.12~bookworm and docker-buildx-plugin=0.38.1-1~debian.12~bookworm; changes require manifest review",
-      "sbom_evidence": "/usr/share/fortemi/builder-third-party-packages.tsv inside the immutable fortemi-builder image",
-      "review_evidence": "docs/content/container-dependency-trust.md#builder-feed-review-2026-11-22",
-      "reviewed_at": "2026-11-22",
-      "update_cadence_days": 90,
-      "rollback": "Rebuild the prior reviewed fortemi-builder digest.",
-      "exception_owner": "Fortemi CI maintainers",
-      "exception_reason": "The apt feed cannot be pinned by digest; retain HTTPS, signed-by fingerprint verification and exact pins docker-ce-cli=5:29.9.3-1~debian.12~bookworm and docker-buildx-plugin=0.38.1-1~debian.12~bookworm under Fortemi/fortemi#1237. The published fortemi-builder:latest still carries buildx 0.35.0 until the next release tag through build-builder.yaml; titan-host-runner, the only runner mapping matric-builder to that image, is inactive. The titan host buildx v0.30.1 upgrade remains tracked in roctinam/sysops#187.",
-      "exception_expires": "2026-12-22"
-    },
-    {
-      "id": "pgdg-archive-postgis",
-      "url": "https://apt-archive.postgresql.org/pub/repos/apt",
-      "role": "bundle-runtime-and-ci-testdb-postgis",
-      "surface": "Dockerfile.bundle",
-      "verification": "HTTPS plus apt signed-by keyring /usr/local/share/keyrings/postgres.gpg.asc inherited from the digest-pinned pgvector base; also used in build/Dockerfile.testdb",
-      "key_fingerprint": "B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8",
-      "version_policy": "bookworm-pgdg-archive main: postgresql-18-postgis-3=3.6.4+dfsg-2.pgdg12+1 and postgresql-18-postgis-3-scripts=3.6.4+dfsg-2.pgdg12+1 only; other archive packages have negative apt priority; remove the source and preferences after installation",
-      "sbom_evidence": "dpkg-query package inventory in the built bundle and testdb images; fresh builds and extension-load acceptance remain required under #1345",
-      "review_evidence": "docs/content/container-dependency-trust.md#pgdg-archive-feed-review-2026-11-28",
-      "reviewed_at": "2026-11-28",
-      "update_cadence_days": 30,
-      "rollback": "Restore the prior reviewed image digests; do not substitute PostGIS 3.7.0 on the PostgreSQL 18.4 base. Remove the archive exception only with the coordinated base/PostGIS update in #1344.",
-      "exception_owner": "Fortemi maintainers",
-      "exception_reason": "The official PGDG archive apt feed cannot be pinned by digest. Retain HTTPS, the inherited PGDG signed-by keyring and exact PostGIS 3.6.4 pins for #1345; #1344 is the coordinated base/PostGIS update and exit from this temporary exception.",
-      "exception_expires": "2026-12-28"
-    }
-  ],
+  "package_feeds": [],
   "internal_image_patterns": [
     {
       "contains": "ghcr.io/fortemi/fortemi",
@@ -323,5 +293,13 @@
       "class": "local-build",
       "owner_issue": 990
     }
-  ]
+  ],
+  "postgis_artifacts": {
+    "version": "3.6.4+dfsg-2.pgdg12+1",
+    "sha256": {
+      "amd64": "c12fe97f4abd7bf021a0818fb72227409bca7c01cb1344c19afc402b6b386390",
+      "arm64": "f1949fbb6821264c0dfb9d10a58c719841c56b238a0f2ce8f78fa392b6861d21",
+      "scripts": "002022de82d0b6f05e3366b339ff8d66b5f9d8df03f5050d42f5fdc60f80395f"
+    }
+  }
 }

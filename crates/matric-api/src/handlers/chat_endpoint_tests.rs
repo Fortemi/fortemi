@@ -237,6 +237,31 @@ fn entry<'a>(body: &'a serde_json::Value, model: &str) -> &'a serde_json::Value 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn list_and_post_mark_expired_provider_context_stale() {
+    use matric_inference::chat_catalog::{CatalogConfig, ProviderModelCatalog};
+    let (addr, _) = openai_mock(vec![("proxy-model", 8192)]).await;
+    let mut state = state_with(
+        vec![
+            closed_ollama(),
+            provider("llamacpp", format!("http://{addr}/v1"), None, true),
+        ],
+        "llamacpp",
+        "proxy-model",
+    )
+    .await;
+    state.chat_model_catalog = Arc::new(ProviderModelCatalog::new(CatalogConfig {
+        fresh_ttl: Duration::ZERO,
+        ..Default::default()
+    }));
+    let (_, body) = list(&state).await;
+    let info = entry(&body, "proxy-model");
+    assert_eq!(info["context_window"], 8192);
+    assert_eq!(info["context_window_stale"], true);
+    let (_, posted) = sync_post(&state, None).await;
+    assert_eq!(posted["model_info"]["context_window_stale"], true);
+}
+
+#[tokio::test]
 async fn list_fetches_metadata_through_policy_client_and_caches_it() {
     let (addr, log) = openai_mock(vec![("proxy-model", 272_000)]).await;
     let state = state_with(
@@ -259,6 +284,7 @@ async fn list_fetches_metadata_through_policy_client_and_caches_it() {
     let info = entry(&body, "proxy-model");
     assert_eq!(info["context_window"], 272_000);
     assert_eq!(info["context_window_source"], "provider");
+    assert_eq!(info["context_window_stale"], false);
     assert_eq!(body["default_model"], "proxy-model");
 
     // A second list is served from the shared catalog: no new outbound call.
@@ -325,7 +351,7 @@ async fn list_override_skips_the_metadata_fetch_entirely() {
         "override-model",
     )
     .await;
-    assert_eq!(reported, ProviderContextReport::default());
+    assert_eq!(reported, (ProviderContextReport::default(), false));
     assert_eq!(log.models_hits.load(Ordering::SeqCst), 0);
 }
 
@@ -393,7 +419,13 @@ async fn hung_metadata_provider_does_not_delay_the_default_entry_beyond_the_cold
 
 #[tokio::test]
 async fn list_excludes_embedding_only_ollama_models_and_keeps_aliases() {
-    let (ollama, _) = ollama_mock(vec!["nomic-embed-text", "Nomic-Embed-Large", "qwen3:8b"]).await;
+    let (ollama, _) = ollama_mock(vec![
+        "nomic-embed-text",
+        "Nomic-Embed-Large",
+        "qwen3:8b",
+        "economic-chat",
+    ])
+    .await;
     let (addr, _) = openai_mock(vec![]).await;
     let state = state_with(
         vec![
@@ -416,7 +448,10 @@ async fn list_excludes_embedding_only_ollama_models_and_keeps_aliases() {
         .collect();
     assert!(models.contains(&"team-embed-assistant"), "{models:?}");
     assert!(models.contains(&"ollama:qwen3:8b"), "{models:?}");
-    assert!(!models.iter().any(|m| m.to_lowercase().contains("nomic")));
+    assert!(models.contains(&"ollama:economic-chat"), "{models:?}");
+    assert!(!models
+        .iter()
+        .any(|m| m.to_lowercase().starts_with("ollama:nomic-")));
     let alias = entry(&body, "team-embed-assistant");
     assert_eq!(alias["kind"], "chat");
     assert!(alias["context_window"].as_u64().unwrap() > 0);
