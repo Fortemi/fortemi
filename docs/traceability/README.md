@@ -57,8 +57,9 @@ python3 -B scripts/ci/verify-release-traceability.py --release --root "$audit/re
 ```
 
 Release mode requires the pinned commit and tree instead of the rolling
-file digest. Both modes check the same declaration links. Preserve the
-historical map before replacing references that diverge across releases.
+file digest. It checks the
+[frozen declaration links](matrix-v2026.11.3.json) for that tree. Update
+only `matrix.json` when declarations change on the development branch.
 
 ## Refresh and review
 

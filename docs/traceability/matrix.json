@@ -2,7 +2,7 @@
   "schema": 1,
   "release": "v2026.11.3",
   "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
-  "source_sha256": "5d3334535a6063e88e8da9da8aaae899f415406526145261bc90c9475fb5ef7d",
+  "source_sha256": "10bd45d0ae084f419ddb6d82b672104f63fff7e8b9f103819123336741d15402",
   "controls": {
     "chat-discovery-destination": {
       "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",
@@ -76,8 +76,9 @@
       "profiles": ["external-embedding"],
       "implementation": [
         "crates/matric-db/src/vector_import.rs#import_run_ndjson",
-        "crates/matric-db/src/vector_import.rs#start_run",
-        "crates/matric-db/src/vector_import.rs#finish_run"
+        "crates/matric-db/src/vector_import/journal.rs#claim",
+        "crates/matric-db/src/vector_import/worker.rs#settle",
+        "crates/matric-db/src/vector_import/journal.rs#save"
       ],
       "tests": ["crates/matric-db/tests/embedding_vector_import_test.rs#external_embedding_run_imports_idempotently_orders_and_deletes"],
       "negative_tests": [
@@ -86,7 +87,7 @@
       ],
       "jobs": ["build"],
       "gaps": [
-        {"status": "unsupported", "owner": "#1314", "reason": "Applying status and replay cannot recover orphaned runs or reconcile committed batches after process death. An interruption and settlement test is missing."}
+        {"status": "unverified", "owner": "#1314", "reason": "The historical build does not establish restart or settlement recovery. The recovery.rs tests require an isolated database and are ignored by default."}
       ]
     },
     "shard-profiles": {
@@ -116,7 +117,7 @@
         "scripts/ci/zip-exception-guard.py#check_data"
       ],
       "tests": [
-        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_current_repository_passes",
+        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_repository_passes_as_of_fixture_date",
         "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_current_zip9_only_passes"
       ],
       "negative_tests": [
