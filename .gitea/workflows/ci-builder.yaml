@@ -852,6 +852,12 @@ jobs:
           cargo metadata --locked --all-features --format-version 1 > zip-exception-metadata.json
           python3 -B scripts/ci/zip-exception-guard.py zip-exception-metadata.json --lockfile Cargo.lock
 
+      - name: Enforce Cargo advisory exception inventory and expiry
+        run: |
+          set -euo pipefail
+          python3 -B -m unittest discover -s scripts/ci -p test_advisory_exception_guard.py
+          python3 -B scripts/ci/advisory-exception-guard.py
+
       - name: Audit Rust deps (cargo-audit)
         # Honors .cargo/audit.toml allowlist for accepted advisories
         # Yanked-package policy is enforced by cargo-deny, where unavoidable

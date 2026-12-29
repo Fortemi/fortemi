@@ -1,0 +1,66 @@
+# Inventory of the exact Cargo advisory/yank suppressions currently in use.
+# Expiry is exclusive at 00:00 UTC. Inventory is not approval to extend a date.
+# Keep the corresponding scanner configs in sync; see Fortemi #1357.
+
+# The approval field cites the original allowlist commit for each legacy entry.
+# Any renewal requires an explicit decision and a new approval reference.
+
+[[exception]]
+id = "RUSTSEC-2023-0071"
+package = "rsa"
+versions = { workspace = ["0.9.10"] }
+configs = ["audit"]
+owner = "maintainers"
+issue = 1357
+expires = 2026-12-01
+approval = "legacy:8eee0bbab"
+scope = "PostgreSQL only on all workspace targets. SQLx MySQL is lock-only."
+reason = "sqlx-mysql 0.8.6 requires rsa ^0.9, below the patched 0.10 line."
+
+[[exception]]
+id = "RUSTSEC-2026-0459"
+package = "libsqlite3-sys"
+versions = { workspace = ["0.30.1"] }
+configs = ["audit", "deny"]
+owner = "maintainers"
+issue = 1357
+expires = 2026-12-01
+approval = "legacy:721b695be"
+scope = "PostgreSQL only on all workspace targets. SQLx SQLite is lock-only."
+reason = "sqlx-sqlite 0.8.6 requires libsqlite3-sys ^0.30.1, below the patched 0.39 line."
+
+[[exception]]
+id = "RUSTSEC-2026-0441"
+package = "pin-utils"
+versions = { workspace = ["0.1.0"] }
+configs = ["audit", "deny"]
+owner = "maintainers"
+issue = 1343
+expires = 2026-12-15
+approval = "legacy:5d0886612"
+scope = "Hosted kms-aws and API dev dependencies on all targets."
+reason = "Unmaintained dependency of aws-smithy-http, aws-smithy-runtime and aws-smithy-types. Removing it requires coordinated SDK and toolchain updates."
+
+[[exception]]
+id = "RUSTSEC-2026-0543"
+package = "chrono"
+versions = { workspace = ["0.4.44"], auth = ["0.4.45"] }
+configs = ["audit", "deny", "auth-deny"]
+owner = "maintainers"
+issue = 1349
+expires = 2026-12-22
+approval = "legacy:90ead75f7"
+scope = "Workspace and auth consumer on all targets, including SQLx chrono and auth timestamp types."
+reason = "All versions are unmaintained. Changing the timestamp type requires a coordinated migration."
+
+[[exception]]
+id = "RUSTSEC-2026-0620"
+package = "curve25519-dalek"
+versions = { workspace = ["4.1.3"] }
+configs = ["audit", "deny"]
+owner = "maintainers"
+issue = 1352
+expires = 2026-12-29
+approval = "legacy:fefc625ac"
+scope = "matric-crypto via x25519-dalek 2.0.1 on stable Rust, including x86_64."
+reason = "RustSec excludes X25519 x-only multiplication. The affected AVX-512 backend in 4.1.3 requires nightly."
