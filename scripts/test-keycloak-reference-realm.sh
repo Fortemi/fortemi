@@ -14,6 +14,7 @@ if grep -qE -- '(^|[[:space:]])(-v|--volume|--mount)[[:space:]=]' "${BASH_SOURCE
 fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+node "$ROOT/scripts/require-node.cjs"
 KEYCLOAK_IMAGE="quay.io/keycloak/keycloak:26.8.2@sha256:8671e6d0c04be1cbad611282a4f01180c548af08a2b028686b00245e90c24406"
 TESTDB_IMAGE="${TESTDB_IMAGE:-matric-testdb:local}"
 RUN_ID="keycloak-it-${CI_RESOURCE_SCOPE:-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}}-${CI_RESOURCE_ATTEMPT:-1}-$$-$(date +%s)"

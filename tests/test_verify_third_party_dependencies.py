@@ -47,8 +47,29 @@ def add_package_feed(root: Path, manifest: dict) -> dict:
 
 
 class ThirdPartyDependencyTests(unittest.TestCase):
-    def test_repository_passes_as_of_fixture_date(self) -> None:
+    # Keep the declaration shared with the historical release traceability map.
+    def test_current_repository_passes(self) -> None:
+        """Check the current inventory against its fixed review date."""
         self.assertEqual(MODULE.verify(ROOT, today=FIXTURE_DATE), [])
+
+    def test_node_ci_pins_match_review_and_local_version(self) -> None:
+        images = json.loads((ROOT / MODULE.MANIFEST).read_text())["images"]
+        reviewed = {image["immutable_reference"] for image in images if image["role"] == "ci-only"}
+        version = (ROOT / ".nvmrc").read_text().strip()
+        self.assertRegex(version, r"^24\.\d+\.\d+$")
+        rows = [line.split() for line in (ROOT / "ci/digests.txt").read_text().splitlines()]
+        for suffix in ("", "-bookworm-slim"):
+            tag = f"node:24{suffix}"
+            [pin] = [row for row in rows if row[:2] == ["container", tag]]
+            self.assertEqual(pin[3], version + suffix)
+            self.assertIn(f"{tag}@{pin[2]}", reviewed)
+
+    def test_unreviewed_node_workflow_is_rejected(self) -> None:
+        with self.fixture_root() as root:
+            workflow = root / ".gitea/workflows/unreviewed.yml"
+            workflow.write_text("container: node:24\n")
+            errors = MODULE.verify(root, today=FIXTURE_DATE)
+            self.assertIn("unreviewed.yml: third-party image is mutable", "\n".join(errors))
 
     def test_review_date_boundary(self) -> None:
         with self.fixture_root() as root:

@@ -1,3 +1,4 @@
+import '../require-node.cjs';
 /** Offline comparison of resource observations; not a collector or execution gate. */
 export const LOAD_TELEMETRY = Object.freeze({
   rssBytes: ['bytes', 'upper'], cpuPercent: ['percent', 'upper'],

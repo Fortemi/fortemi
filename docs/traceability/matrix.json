@@ -2,7 +2,7 @@
   "schema": 1,
   "release": "v2026.11.3",
   "revision": "151ac4abc9f9f377bf89c244418fab8b294e2884",
-  "source_sha256": "10bd45d0ae084f419ddb6d82b672104f63fff7e8b9f103819123336741d15402",
+  "source_sha256": "9a227c40a0a2eeed0a9770c1f78c1b38ff3472ebc171cbc0046161f38b9cd821",
   "controls": {
     "chat-discovery-destination": {
       "requirement": "Return a usable window for configured chat models. Bound provider metadata reads and enforce the inference destination policy.",
@@ -117,7 +117,7 @@
         "scripts/ci/zip-exception-guard.py#check_data"
       ],
       "tests": [
-        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_repository_passes_as_of_fixture_date",
+        "tests/test_verify_third_party_dependencies.py#ThirdPartyDependencyTests.test_current_repository_passes",
         "scripts/ci/test_zip_exception_guard.py#ZipExceptionGuardTests.test_current_zip9_only_passes"
       ],
       "negative_tests": [

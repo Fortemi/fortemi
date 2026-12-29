@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import '../../../scripts/require-node.cjs'
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { readFile, writeFile } from 'node:fs/promises'

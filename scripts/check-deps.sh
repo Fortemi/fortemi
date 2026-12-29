@@ -40,7 +40,9 @@ require() {
 }
 
 require cargo "Install Rust: https://rustup.rs/"
-require npm "Install Node.js 18+: https://nodejs.org/"
+require node "Install Node.js 24+: https://nodejs.org/"
+node scripts/require-node.cjs
+require npm "Install npm with Node.js 24+: https://nodejs.org/"
 
 echo -e "${YELLOW}[1/4] Rust workspace: cargo check${NC}"
 if cargo check --workspace --quiet 2>&1 | tail -3; then

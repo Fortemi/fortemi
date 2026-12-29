@@ -114,6 +114,7 @@ jobs:
 
           # Test Node.js
           docker run --rm ${IMAGE}:latest node --version
+          docker run --rm ${IMAGE}:latest node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 24 ? 0 : 1)'
           docker run --rm ${IMAGE}:latest npm --version
 
           # Test contract and deployment tools used without per-job package installs

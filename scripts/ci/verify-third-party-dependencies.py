@@ -300,6 +300,16 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
         for raw in COMPOSE_IMAGE.findall(text):
             classify(resolve_defaults(raw), relative)
 
+    # Workflow images normally live in ci/digests.txt. Node also supplies
+    # the test toolchain, so check its CI pins against the reviewed inventory.
+    for pattern in (".gitea/workflows/*.y*ml", "scripts/ci/*.py", "scripts/ci/*.sh"):
+        for path in root.glob(pattern):
+            for reference in re.findall(
+                r"(?<![\w/-])node:[0-9][\w.-]*(?:@sha256:[0-9a-f]+)?",
+                path.read_text(encoding="utf-8"),
+            ):
+                classify(reference, str(path.relative_to(root)))
+
     # CI-only images can be pinned in shell harnesses rather than Dockerfiles.
     # Verify every explicitly declared shell surface against the same manifest.
     shell_surfaces = {surface for surfaces in declared_surfaces.values()

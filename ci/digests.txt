@@ -5,7 +5,8 @@
 # Per .claude/rules/ci-action-pinning.md.
 #
 # kind       name              pin                                                                       resolved-version  date-pinned  rationale
-container    node:20           sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5    20                2026-06-13   initial pin (docsite-build, docsite-deploy)
+container    node:24           sha256:94e2ee3f505eff24c7ce2b866a6df9285f9652c42c9beefd1070ec3effc13e1f    24.24.0           2026-12-29   #1306 conformance, docs and main-side-effect
+container    node:24-bookworm-slim  sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202  24.24.0-bookworm-slim  2026-12-29   #1306 CI builder Node toolchain
 action       actions/checkout  34e114876b0b11c390a56381ad16ebd13914f8d5                                  v4                2026-06-13   initial pin (docsite-build, docsite-deploy); commit the v4 tag resolved to
 action       actions/upload-artifact    ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5                         v3                2026-07-06   checkpoint pin (ci-builder, publish-sidecar); commit the v3 tag resolved to
 action       actions/download-artifact  9bc31d5ccc31df68ecc42ccf4149144866c47d8a                         v3                2026-07-06   checkpoint pin (publish-sidecar); commit the v3 tag resolved to

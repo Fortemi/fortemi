@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import '../require-node.cjs';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 

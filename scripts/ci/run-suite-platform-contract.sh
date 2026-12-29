@@ -8,6 +8,7 @@ ulimit -c 0
 export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
 
 ORCHESTRATOR_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+node "$ORCHESTRATOR_ROOT/scripts/require-node.cjs"
 MANIFEST="${SUITE_PLATFORM_MANIFEST:-${ORCHESTRATOR_ROOT}/contracts/suite-conformance/platform-matrix.json}"
 OUTPUT_INPUT="${1:-${ORCHESTRATOR_ROOT}/target/suite-platform-contract}"
 if [[ "$OUTPUT_INPUT" == /* ]]; then
