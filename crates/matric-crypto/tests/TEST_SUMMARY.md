@@ -219,7 +219,7 @@ Slowest: ~200ms (1000 keypair generation)
 
 The test suite validates integration with:
 
-- `x25519-dalek = "2"` - Curve25519 ECDH
+- `x25519-dalek = "3.0.0"` - Curve25519 ECDH
 - `aes-gcm = "0.10"` - AES-256-GCM encryption
 - `blake3 = "1"` - BLAKE3 hashing
 - `bs58 = "0.5"` - Base58 encoding
