@@ -840,6 +840,42 @@ async fn wait_for_hits(counter: &AtomicUsize, at_least: usize) {
     }
 }
 
+async fn assert_ready_chat_during_selected_model_discovery(streaming: bool) {
+    let (state, log) = hung_tags_default_ollama().await;
+    let first_state = state.clone();
+    let stalled = tokio::spawn(async move {
+        let model = Some("custom-local:1b");
+        if streaming {
+            stream_post(&first_state, model).await
+        } else {
+            sync_post(&first_state, model).await.0
+        }
+    });
+
+    // The selected model needs /api/tags. The default can generate immediately.
+    wait_for_hits(&log.tags_hits, 1).await;
+    assert_eq!(log.tags_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 0);
+    let (status, body) = tokio::time::timeout(Duration::from_secs(2), sync_post(&state, None))
+        .await
+        .expect("ready chat must not wait for discovery");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"][0]["content"], "ok");
+    assert_eq!(log.chat_hits.load(Ordering::SeqCst), 1);
+    assert!(!stalled.is_finished(), "discovery must still be pending");
+    stalled.abort();
+}
+
+#[tokio::test]
+async fn sync_model_discovery_leaves_the_only_generation_permit_available() {
+    assert_ready_chat_during_selected_model_discovery(false).await;
+}
+
+#[tokio::test]
+async fn stream_model_discovery_leaves_the_only_generation_permit_available() {
+    assert_ready_chat_during_selected_model_discovery(true).await;
+}
+
 #[tokio::test]
 async fn no_model_sync_post_does_not_wait_on_a_hung_ollama_discovery() {
     let (state, log) = hung_tags_default_ollama().await;
