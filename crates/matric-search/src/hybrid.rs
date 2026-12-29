@@ -444,10 +444,20 @@ impl HybridSearchEngine {
         let mut semantic_count = 0;
         if config.fts_weight > 0.0 && !query.trim().is_empty() {
             let fts_start = Instant::now();
+            let reranked = query_embedding.is_some()
+                && (config.semantic_weight > 0.0 || config.diversity.unwrap_or(0.0) > 0.0);
+            // Strict SQL returns unique notes in rank order. Without another
+            // ranker, a full page needs neither extra evidence nor an OR rerun.
+            // Keep the larger reservoir for expansion when the page is short.
+            let strict_limit = if reranked {
+                candidate_limit
+            } else {
+                limit.min(candidate_limit)
+            };
             let strict_hits = lexical_compiled_on_connection(
                 connection,
                 &strict_query,
-                candidate_limit,
+                strict_limit,
                 strategy,
                 &scope,
             )
@@ -461,9 +471,6 @@ impl HybridSearchEngine {
             // exact (full) hits to fill the page of a lexical-only search it cannot
             // change the result, so skip it. A fused semantic list or MMR re-ranks
             // across lists, so the rerun is kept there.
-            let semantic_active = config.semantic_weight > 0.0 && query_embedding.is_some();
-            let mmr_active = config.diversity.unwrap_or(0.0) > 0.0 && query_embedding.is_some();
-            let reranked = semantic_active || mmr_active;
             let hits = if decision.policy == "minimum_should_match"
                 && !config
                     .query_policy
@@ -528,27 +535,29 @@ impl HybridSearchEngine {
             }
         }
         let fusion_start = Instant::now();
-        // Classify the entire bounded union before fusion truncation. Semantic
-        // candidates cannot bypass a relaxed minimum-should-match requirement.
-        let ids = lists
-            .iter()
-            .flatten()
-            .map(|h| h.note_id)
-            .collect::<Vec<_>>();
+        // Strict lexical hits already satisfied the same unit predicate in SQL.
+        // Only an expanded or semantic list can introduce partial matches.
+        let strict_only = semantic_count == 0 && fts_count == exact_hits;
         let classify_start = Instant::now();
-        let matches = if lexical_policy && !parsed.explicit {
+        let mut classify_ids = 0;
+        let matches = if lexical_policy && !parsed.explicit && !strict_only {
+            let ids = lists
+                .iter()
+                .flatten()
+                .map(|h| h.note_id)
+                .collect::<Vec<_>>();
+            classify_ids = ids.len();
             classify_lexical_matches(connection, &ids, &strict_query, &terms, strategy).await?
         } else {
             Vec::new()
         };
         let classify_ms = classify_start.elapsed().as_millis() as u64;
-        let classify_ids = ids.len();
         let full_ids = matches
             .iter()
             .filter(|(_, full, _)| *full)
             .map(|(id, _, _)| *id)
             .collect::<std::collections::HashSet<_>>();
-        if decision.policy == "minimum_should_match" && config.fts_weight > 0.0 {
+        if !strict_only && decision.policy == "minimum_should_match" && config.fts_weight > 0.0 {
             let eligible = matches
                 .iter()
                 .filter(|(_, full, count)| *full || *count >= decision.required_terms as i64)
@@ -610,14 +619,14 @@ impl HybridSearchEngine {
         };
         // Stable partition after every rank-changing step. Within each tier,
         // retain fused/MMR order, including the UUID tie break from fusion.
-        if lexical_policy && !parsed.explicit && config.fts_weight > 0.0 {
+        if !strict_only && lexical_policy && !parsed.explicit && config.fts_weight > 0.0 {
             results.sort_by_key(|hit| !full_ids.contains(&hit.hit.note_id));
         }
         results.truncate(limit as usize);
         let match_tiers = results
             .iter()
             .map(|hit| {
-                if parsed.explicit || full_ids.contains(&hit.hit.note_id) {
+                if parsed.explicit || strict_only || full_ids.contains(&hit.hit.note_id) {
                     "full"
                 } else {
                     "partial"

@@ -24097,6 +24097,7 @@ async fn search_notes(
         eligible_fts_cache_key(&state.search_cache, &query, &archive_ctx.schema, limit)
     };
 
+    let cache_started = std::time::Instant::now();
     // Check cache first
     if let Some(ref key) = cache_key {
         if let Some(cached) = state.search_cache.get::<SearchResponse>(key).await {
@@ -24104,12 +24105,15 @@ async fn search_notes(
                 query_len = telemetry_text_len(&query.q),
                 has_filters = query.filters.is_some(),
                 archive_schema_len = telemetry_text_len(&archive_ctx.schema),
+                cache_ms = cache_started.elapsed().as_millis() as u64,
                 "Search cache hit"
             );
             return Ok(Json(cached));
         }
     }
 
+    let cache_ms = cache_started.elapsed().as_millis() as u64;
+    let setup_started = std::time::Instant::now();
     let mut config = match query.mode.as_deref() {
         Some("fts") => HybridSearchConfig::fts_only(),
         Some("semantic") => HybridSearchConfig::semantic_only(),
@@ -24148,49 +24152,37 @@ async fn search_notes(
     // Resolve the target set before generating a query vector. Set-scoped
     // searches must use the same model/dimension contract as their stored
     // embeddings; unscoped searches use the archive's default set when available.
+    let needs_embedding = config.semantic_weight > 0.0;
     let lookup_slug = query
         .embedding_set
         .clone()
-        .or_else(|| (config.semantic_weight > 0.0).then(|| "default".to_string()));
-    let lookup_db = state.db.clone();
-    let (resolved_set, resolved_profile) = with_request_schema(
-        &state,
-        scope.clone(),
-        archive_ctx.schema.clone(),
-        move |connection| {
-            Box::pin(async move {
-                let set = match lookup_slug {
-                    Some(slug) => {
-                        lookup_db
-                            .embedding_sets
-                            .get_by_slug_tx(connection, &slug)
-                            .await?
-                    }
-                    None => None,
-                };
-                let profile = if let Some(set) = &set {
-                    match set.embedding_config_id {
-                        Some(id) => {
-                            lookup_db
-                                .embedding_sets
-                                .get_config_tx(connection, id)
-                                .await?
+        .or_else(|| needs_embedding.then(|| "default".to_string()));
+    let (resolved_set, resolved_profile) = if let Some(slug) = lookup_slug {
+        let sets = matric_db::PgEmbeddingSetRepository::new(state.db.pool.clone());
+        with_request_schema(
+            &state,
+            scope.clone(),
+            archive_ctx.schema.clone(),
+            move |connection| {
+                Box::pin(async move {
+                    let set = sets.get_by_slug_tx(connection, &slug).await?;
+                    // FTS uses an explicit set for membership filtering only.
+                    let profile = if let Some(set) = set.as_ref().filter(|_| needs_embedding) {
+                        match set.embedding_config_id {
+                            Some(id) => sets.get_config_tx(connection, id).await?,
+                            None => sets.get_default_config_tx(connection).await?,
                         }
-                        None => {
-                            lookup_db
-                                .embedding_sets
-                                .get_default_config_tx(connection)
-                                .await?
-                        }
-                    }
-                } else {
-                    None
-                };
-                Ok((set, profile))
-            })
-        },
-    )
-    .await?;
+                    } else {
+                        None
+                    };
+                    Ok((set, profile))
+                })
+            },
+        )
+        .await?
+    } else {
+        (None, None)
+    };
     let mut embedding_set_id = None;
     let mut embedding_contract_set_id = None;
     let mut embedding_profile = None;
@@ -24204,10 +24196,9 @@ async fn search_notes(
         embedding_truncate_dimension = set.truncate_dim;
         embedding_query_template = set.query_template;
 
-        let profile = resolved_profile;
-        if let Some(profile) = profile {
+        if let Some(profile) = resolved_profile {
             embedding_profile = Some(profile);
-        } else {
+        } else if needs_embedding {
             embedding_contract_failure = Some(SearchEmbeddingFailure {
                 code: "embedding_contract_unavailable",
                 provider_id_len: 0,
@@ -24344,6 +24335,8 @@ async fn search_notes(
         request = request.with_updated_before(ts);
     }
 
+    let setup_ms = setup_started.elapsed().as_millis() as u64;
+    let retrieval_started = std::time::Instant::now();
     let results = with_request_schema(
         &state,
         scope,
@@ -24354,6 +24347,16 @@ async fn search_notes(
     )
     .await?;
     let total = results.len();
+
+    tracing::info!(
+        requested_mode,
+        limit,
+        cache_ms,
+        setup_ms,
+        retrieval_ms = retrieval_started.elapsed().as_millis() as u64,
+        result_count = total,
+        "Search request stage timings"
+    );
 
     let response = SearchResponse {
         results,

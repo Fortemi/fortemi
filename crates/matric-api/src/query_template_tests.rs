@@ -243,3 +243,63 @@ async fn set_templates_persist_validate_as_problem_and_guard_degrades_to_fts(adm
     assert_eq!(body["results"][0]["note_id"], note_id.to_string(), "{body}");
     pool.close().await;
 }
+
+#[sqlx::test(migrations = false)]
+async fn fts_limit_one_skips_embeddings_and_only_hydrates_the_page(admin: sqlx::PgPool) {
+    use tracing::instrument::WithSubscriber;
+
+    let db = embedding_dimension_tests::database(admin).await;
+    sqlx::query(
+        "WITH seeded AS (
+            INSERT INTO note (id, format, source, created_at_utc, updated_at_utc, title)
+            SELECT gen_random_uuid(), 'markdown', 'test', now(), now(),
+                   CASE WHEN i = 1000 THEN 'generation' ELSE 'other' END
+            FROM generate_series(1, 1000) i RETURNING id
+        )
+        INSERT INTO note_revised_current (note_id, content) SELECT id, 'generation' FROM seeded",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let state = tests::build_call_api_test_state(db, "fixture").await;
+    let provider = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", provider.local_addr().unwrap());
+    state.inference_runtime.write().unwrap().provider_registry = Arc::new(registry("openai", &url));
+    let app = Router::new()
+        .route("/api/v1/search", get(search_notes))
+        .layer(Extension(ArchiveContext::default()))
+        .with_state(state);
+
+    for (term, expected) in [("zzqxnonexistentterm", 0), ("generation", 1)] {
+        // Check actual stage counts, independent of wall-clock speed or cache hits.
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(log.reopen().unwrap())
+            .finish();
+        let uri = format!("/api/v1/search?q={term}&mode=fts&limit=1");
+        let (status, body) = response(&app, Method::GET, &uri, Value::Null)
+            .with_subscriber(subscriber)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["total"], expected);
+        assert_eq!(body["degraded"], false);
+        if expected == 1 {
+            assert_eq!(body["results"][0]["title"], "generation");
+        }
+        let timings = std::fs::read_to_string(log.path()).unwrap();
+        assert!(
+            timings.contains(&format!("exact_hits={expected} ")),
+            "{timings}"
+        );
+        assert!(timings.contains("classify_ids=0 "), "{timings}");
+        assert!(timings.contains("semantic_hits=0 "), "{timings}");
+        assert_eq!(
+            provider.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
