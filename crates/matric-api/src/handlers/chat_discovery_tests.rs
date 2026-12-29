@@ -111,6 +111,10 @@ async fn ollama_latest_aliases_match_discovery_and_keep_explicit_tags_exact() {
     let latest = entry(&catalog, "local:latest");
     assert_eq!(catalog["default_model"], "local:latest");
     assert_eq!(&sync_post(&state, None).await.1["model_info"], latest);
+    assert_eq!(
+        stream_done_frame(&state, None).await["model"],
+        "local:latest"
+    );
     for slug in [
         "local",
         "local:latest",

@@ -1297,10 +1297,13 @@ pub async fn chat_stream_handler(
     };
 
     // 3. Resolve and validate the model before reserving generation capacity.
-    let target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
+    let mut target = match resolve_chat_target(&state, &runtime, req.model.as_deref()).await {
         Ok(target) => target,
         Err(err_response) => return err_response,
     };
+    if req.model.is_none() {
+        enrich_default_target_from_cache(&state, &runtime.registry, &mut target);
+    }
     // The `done` frame reports the canonical slug clients send back (L1).
     let done_model = target
         .registry
