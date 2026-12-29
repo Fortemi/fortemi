@@ -303,9 +303,9 @@ jobs:
 
           docker build --platform linux/arm64 \
             -f "$build_dir/build/Dockerfile.builder" \
-            -t "fortemi-builder:$scope" "$build_dir"
+            -t "localhost/fortemi-builder:$scope" "$build_dir"
           docker build --platform linux/arm64 \
-            --build-arg "BUILDER=fortemi-builder:$scope" \
+            --build-arg "BUILDER_TAG=$scope" \
             -f "$build_dir/build/Dockerfile.suite" -t "$image" "$build_dir"
 
           db_password="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
