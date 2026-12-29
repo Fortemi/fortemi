@@ -41,7 +41,7 @@ handlers/outbox/all-consumer/CI/delivery/release gates. Full20scope/holds and NO
 remain. See suite Cycle95 source, browser, cleanup and release-reconciliation receipts.
 
 > **Status:** Active — reference until all planned phases are complete.
-> **Created:** 2026-06-24 · **Last updated:** 2026-12-28 (America/New_York)
+> **Created:** 2026-06-24 · **Last updated:** 2026-12-29 (America/New_York)
 > **Tracker:** Gitea `Fortemi/fortemi` (authoritative). Issue numbers below are Gitea issues.
 > **Source:** Synthesized from the 2026-06-21→23 open-issue audit sweep (#746–#1006), the milestone structure, the 2026-06-23 interactive product-decision Q&A (31 decisions recorded on-issue), and the 2026-08-23 full-open-backlog rebaseline.
 
@@ -52,7 +52,12 @@ remain. See suite Cycle95 source, browser, cleanup and release-reconciliation re
   `origin/main` at `a2cb87bc4028`. This section records the recovery plan.
 - [x] #1365 replaced the Docker feed with four authenticated amd64/arm64
   package locks. The local amd64 builder and package inventory passed.
-- [!] Recovery remains blocked on the other reviews and the PGDG decision.
+- [x] #1383 reviewed eleven image pins and both sidecar locks on 2026-12-29.
+  Both builds now install SHA-256-locked PostGIS artifacts. The PGDG archive
+  exception is retired. See `docs/content/container-dependency-trust.md` for
+  evidence and urgent security follow-up.
+- [!] The Keycloak review (#1364) remains open. The tables below preserve
+  the pre-change baseline.
 
 Run both checks in the **Check Docker bundle exposure policy** step of
 `.gitea/workflows/ci-builder.yaml` independently. The first failure can hide
@@ -72,9 +77,9 @@ Baseline indices refer to `docker/third-party-dependencies.json` and, for
 | --- | --- | --- | --- |
 | 2026-12-13 | 2026-12-14 | `images[11]` keycloak-reference-realm | Review the image last checked 2026-11-13 (30 days). |
 | 2026-12-22 | 2026-12-23 | `package_feeds[0]` docker-debian-ci | Retired under #1365. The new artifact lock has a 90-day review cadence. |
-| 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Review all eleven image pins. |
-| 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Review the feed and separately resolve its expired exception (#1345, planned exit #1344). |
-| 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Review both sidecar dependency graphs and lock hashes. |
+| 2026-12-28 | 2026-12-29 | `images[0..10]` (inclusive, listed below) | Reviewed under #1383. |
+| 2026-12-28 | 2026-12-29 | `package_feeds[1]` pgdg-archive-postgis | Retired under #1383. The coordinated upgrade remains under #1344. |
+| 2026-12-28 | 2026-12-29 | `locks[0]` gliner and `locks[1]` pyannote | Reviewed both graphs and lock hashes under #1383. |
 
 All reviews due December 28 were last recorded on 2026-11-28 with a 30-day
 cadence. The eleven image IDs in manifest order are
@@ -87,8 +92,7 @@ and `llamacpp-server`.
 
 1. Address the remaining failures and the entire December 28 cohort together.
    Record evidence for each completed review before changing review dates.
-2. Have Fortemi maintainers resolve PGDG. Retire or replace the exception
-   where possible. Joe must explicitly approve any residual risk or extension with
+2. Both feed exceptions are retired. Joe must explicitly approve any new exception with
    rationale, owner and new expiry. A review does not renew an exception.
 3. Before declaring recovery, require both commands to exit zero on the
    actual CI date and rerun the workflow step. A December 28 sidecar pass
@@ -1079,6 +1083,8 @@ All recorded as "Operator product decision" comments on-issue. Keystones: **#853
 - Current backlog rebaseline: `.aiwg/planning/issue-roadmap-audit-2026-08-23.md`.
 
 ## Progress log
+
+- 2026-12-29 — #1383 resolved 15 dependency review failures and verified PostGIS 3.6.4 on PostgreSQL 18.4 in the amd64 test database.
 
 - 2026-12-28 — #1378 aligns default Ollama generation, explicit selection and model discovery on the approved endpoint after live updates. All 69 targeted configuration and chat tests passed locally, including a warm catalog and a subsequent registry rebuild.
 

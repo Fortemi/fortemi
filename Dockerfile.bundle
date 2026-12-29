@@ -63,9 +63,6 @@ ARG BUILD_DATE=unknown
 # Auto-detected by platform where applicable, or override explicitly
 ARG ENABLE_OPEN3D=auto
 ARG ENABLE_POSTGIS=true
-# Matches the PostgreSQL 18.4 base above; newer PGDG PostGIS builds need a
-# later 18.x minor and fail to load. Bump with the base digest (#1344).
-ARG POSTGIS_VERSION=3.6.4+dfsg-2.pgdg12+1
 ARG ENABLE_OCR=true
 ARG ENABLE_FFMPEG=true
 
@@ -80,7 +77,10 @@ LABEL org.opencontainers.image.created="${BUILD_DATE}"
 
 # Install runtime dependencies for matric-api and Node.js for MCP server.
 # Optional components are controlled by ENABLE_* build args.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# APT 2.6.1 on the pinned base requires zero retries for CVE-2026-109518.
+RUN rm /etc/apt/sources.list.d/pgdg.list \
+    && echo 'Acquire::Retries "0";' > /etc/apt/apt.conf.d/99fortemi-no-retries \
+    && apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     libssl3 \
     libatomic1 \
@@ -104,21 +104,34 @@ RUN if [ "$ENABLE_FFMPEG" = "true" ]; then \
         && rm -rf /var/lib/apt/lists/*; \
     else echo "FFmpeg disabled"; fi
 
-# Optional: PostGIS (spatial/geographic queries)
-# The pinned base supplies PGDG's signed-by keyring (fingerprint
-# B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8). Only the exact PostGIS pins
-# may use the archive; other packages keep their existing sources (#1345).
-RUN if [ "$ENABLE_POSTGIS" = "true" ]; then \
-        printf '%s\n' 'deb [ signed-by=/usr/local/share/keyrings/postgres.gpg.asc ] https://apt-archive.postgresql.org/pub/repos/apt bookworm-pgdg-archive main' \
-            > /etc/apt/sources.list.d/pgdg-archive.list \
-        && printf 'Package: postgresql-18-postgis-3 postgresql-18-postgis-3-scripts\nPin: version %s\nPin-Priority: 990\n\nPackage: *\nPin: origin "apt-archive.postgresql.org"\nPin-Priority: -1\n' "${POSTGIS_VERSION}" \
-            > /etc/apt/preferences.d/pgdg-archive \
-        && apt-get update && apt-get install -y --no-install-recommends \
-            postgresql-18-postgis-3=${POSTGIS_VERSION} \
-            postgresql-18-postgis-3-scripts=${POSTGIS_VERSION} \
-        && rm /etc/apt/sources.list.d/pgdg-archive.list /etc/apt/preferences.d/pgdg-archive \
-        && rm -rf /var/lib/apt/lists/*; \
-    else echo "PostGIS disabled"; fi
+# Keep this block identical in both images. CI stages testdb without the repo.
+# PGDG signed archive hashes for PostgreSQL 18.4. Upgrade together (#1344).
+RUN <<'POSTGIS'
+set -eu
+[ "$ENABLE_POSTGIS" = true ] || exit 0
+version=3.6.4+dfsg-2.pgdg12+1
+pool=https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgis
+arch=$(dpkg --print-architecture)
+case "$arch" in
+    amd64) digest=c12fe97f4abd7bf021a0818fb72227409bca7c01cb1344c19afc402b6b386390 ;;
+    arm64) digest=f1949fbb6821264c0dfb9d10a58c719841c56b238a0f2ce8f78fa392b6861d21 ;;
+    *) echo "Unsupported PostGIS architecture: $arch" >&2; exit 1 ;;
+esac
+scripts_digest=002022de82d0b6f05e3366b339ff8d66b5f9d8df03f5050d42f5fdc60f80395f
+binary=postgresql-18-postgis-3_${version}_${arch}.deb
+scripts=postgresql-18-postgis-3-scripts_${version}_all.deb
+work=$(mktemp -d)
+chown _apt "$work"
+cd "$work"
+/usr/lib/apt/apt-helper download-file "$pool/$binary" "$binary" "SHA256:$digest"
+/usr/lib/apt/apt-helper download-file "$pool/$scripts" "$scripts" "SHA256:$scripts_digest"
+apt-get update
+apt-get install -y --no-install-recommends "./$binary" "./$scripts"
+rm -f "$binary" "$scripts"
+cd /
+rmdir "$work"
+rm -rf /var/lib/apt/lists/*
+POSTGIS
 
 # Node.js for MCP server (always required)
 COPY --from=node-runtime /usr/local/bin/node /usr/local/bin/node

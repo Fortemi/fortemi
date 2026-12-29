@@ -21,6 +21,19 @@ SPEC.loader.exec_module(MODULE)
 TODAY = dt.date(2026, 7, 19)
 
 
+def package_feed() -> dict:
+    """Exercise exception policy independently of the retired production feeds."""
+    return {
+        "id": "example", "url": "https://packages.example.invalid",
+        "surface": "Dockerfile.bundle", "role": "test",
+        "verification": "signed index", "key_fingerprint": "A" * 40,
+        "version_policy": "exact", "sbom_evidence": "package list",
+        "reviewed_at": TODAY.isoformat(), "update_cadence_days": 30,
+        "rollback": "restore image", "exception_owner": "test",
+        "exception_expires": TODAY.isoformat(),
+    }
+
+
 class ThirdPartyDependencyTests(unittest.TestCase):
     def test_current_repository_passes(self) -> None:
         self.assertEqual(MODULE.verify(ROOT, today=TODAY), [])
@@ -156,9 +169,12 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             manifest_path = root / MODULE.MANIFEST
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             manifest["images"][0]["reviewed_at"] = "2025-01-01"
-            feeds = {feed["id"]: feed for feed in manifest["package_feeds"]}
-            self.assertNotIn("docker-debian-ci", feeds)
-            feeds["pgdg-archive-postgis"]["exception_expires"] = "2026-07-18"
+            self.assertEqual(manifest["package_feeds"], [])
+            feed = package_feed()
+            feed["exception_expires"] = (TODAY - dt.timedelta(days=1)).isoformat()
+            manifest["package_feeds"].append(feed)
+            with (root / feed["surface"]).open("a") as surface:
+                surface.write(f"\n# {feed['url']} {feed['key_fingerprint']}\n")
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
             errors = MODULE.verify(root, today=TODAY)
@@ -258,6 +274,55 @@ class ThirdPartyDependencyTests(unittest.TestCase):
             errors = MODULE.verify(root, today=TODAY)
             self.assertIn("digest is absent", "\n".join(errors))
             self.assertIn("surfaces mismatch", "\n".join(errors))
+
+    def test_postgis_hashes_are_required_on_both_surfaces(self) -> None:
+        for surface in ("Dockerfile.bundle", "build/Dockerfile.testdb"):
+            with self.subTest(surface=surface), self.fixture_root() as root:
+                lock = json.loads((root / MODULE.MANIFEST).read_text())["postgis_artifacts"]
+                path = root / surface
+                original = path.read_text()
+                for value in [lock["version"], *lock["sha256"].values()]:
+                    with self.subTest(pin=value):
+                        path.write_text(original.replace(value, "0" * len(value)))
+                        errors = MODULE.verify(root, today=TODAY)
+                        self.assertIn(f"{surface}: reviewed PostGIS", "\n".join(errors))
+
+    def test_postgis_unverified_or_mutable_install_is_rejected(self) -> None:
+        for before, after in (
+            ('"SHA256:$digest"', ""),
+            ('"SHA256:$scripts_digest"', ""),
+            ("apt-helper download-file", "apt-helper download-file --allow-unauthenticated"),
+            ('"./$binary"', 'postgresql-18-postgis-3'),
+            ("pgdg.list", "other.list"),
+            ('Acquire::Retries "0"', 'Acquire::Retries "3"'),
+            ("exit 1 ;;", "exit 0 ;;"),
+            ("POSTGIS\n\n#", "POSTGIS\nRUN echo bookworm-pgdg-archive\n\n#"),
+        ):
+            with self.subTest(before=before), self.fixture_root() as root:
+                path = root / "build/Dockerfile.testdb"
+                path.write_text(path.read_text().replace(before, after))
+                self.assertIn("PostGIS", "\n".join(MODULE.verify(root, today=TODAY)))
+
+    def test_postgis_manifest_requires_a_complete_artifact_set(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            lock = manifest["postgis_artifacts"]
+            for invalid in (None, {"version": "*"}, {**lock, "sha256": {}},
+                            {**lock, "sha256": {**lock["sha256"], "arm64": "bad"}}):
+                with self.subTest(lock=invalid):
+                    path.write_text(json.dumps({**manifest, "postgis_artifacts": invalid}))
+                    self.assertIn("postgis_artifacts", "\n".join(MODULE.verify(root, today=TODAY)))
+
+    def test_pgdg_archive_exception_cannot_be_restored(self) -> None:
+        with self.fixture_root() as root:
+            path = root / MODULE.MANIFEST
+            manifest = json.loads(path.read_text())
+            feed = {**package_feed(), "id": "pgdg-archive-postgis",
+                    "url": "https://apt-archive.postgresql.org/pub/repos/apt"}
+            manifest["package_feeds"].append(feed)
+            path.write_text(json.dumps(manifest))
+            self.assertIn("retired PGDG archive", "\n".join(MODULE.verify(root, today=TODAY)))
 
     def fixture_root(self):
         temporary = tempfile.TemporaryDirectory()

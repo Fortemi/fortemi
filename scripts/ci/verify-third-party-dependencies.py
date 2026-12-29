@@ -133,6 +133,50 @@ def validate_review(
         errors.append(f"{label} review is stale")
 
 
+def verify_postgis(root: Path, lock: Any, errors: list[str]) -> None:
+    """Check both self-contained installs against the signed-index artifact pins."""
+    version = lock.get("version") if isinstance(lock, dict) else None
+    hashes = lock.get("sha256") if isinstance(lock, dict) else None
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9][0-9a-zA-Z.+~-]*", version):
+        errors.append("postgis_artifacts.version must be an exact package version")
+        return
+    if (not isinstance(hashes, dict) or set(hashes) != {"amd64", "arm64", "scripts"}
+            or not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values())):
+        errors.append("postgis_artifacts.sha256 requires amd64, arm64 and scripts hashes")
+        return
+
+    required = [
+        "RUN rm /etc/apt/sources.list.d/pgdg.list \\",
+        '&& echo \'Acquire::Retries "0";\' > /etc/apt/apt.conf.d/99fortemi-no-retries \\',
+        "RUN <<'POSTGIS'",
+        "set -eu",
+        f"version={version}",
+        "pool=https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgis",
+        "arch=$(dpkg --print-architecture)",
+        f"amd64) digest={hashes['amd64']} ;;",
+        f"arm64) digest={hashes['arm64']} ;;",
+        '*) echo "Unsupported PostGIS architecture: $arch" >&2; exit 1 ;;',
+        f"scripts_digest={hashes['scripts']}",
+        "binary=postgresql-18-postgis-3_${version}_${arch}.deb",
+        "scripts=postgresql-18-postgis-3-scripts_${version}_all.deb",
+        '/usr/lib/apt/apt-helper download-file "$pool/$binary" "$binary" "SHA256:$digest"',
+        '/usr/lib/apt/apt-helper download-file "$pool/$scripts" "$scripts" "SHA256:$scripts_digest"',
+        'apt-get install -y --no-install-recommends "./$binary" "./$scripts"',
+        "POSTGIS",
+    ]
+    for surface in ("Dockerfile.bundle", "build/Dockerfile.testdb"):
+        path = root / surface
+        if not path.is_file():
+            errors.append(f"{surface}: missing PostGIS install surface")
+            continue
+        text = path.read_text(encoding="utf-8")
+        lines = iter(line.strip() for line in text.splitlines())
+        if not all(step in lines for step in required):
+            errors.append(f"{surface}: reviewed PostGIS artifact pins or install steps drifted")
+        if "pgdg-archive" in text or "postgresql-18-postgis-3=" in text:
+            errors.append(f"{surface}: mutable PostGIS feed installation is forbidden")
+
+
 def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
     root = root.resolve()
     today = today or dt.date.today()
@@ -155,6 +199,8 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
     if not isinstance(internal_patterns, list):
         errors.append(f"{MANIFEST}: internal_image_patterns must be an array")
         return errors
+
+    verify_postgis(root, manifest.get("postgis_artifacts"), errors)
 
     immutable_to_item: dict[str, dict[str, Any]] = {}
     declared_surfaces: dict[str, set[str]] = {}
@@ -295,6 +341,8 @@ def verify(root: Path, *, today: dt.date | None = None) -> list[str]:
         if not isinstance(url, str) or not url.startswith("https://"):
             errors.append(f"{label}.url must be an HTTPS URL")
             continue
+        if item["id"] == "pgdg-archive-postgis" or url.startswith("https://apt-archive.postgresql.org/"):
+            errors.append(f"{label}: retired PGDG archive feed is forbidden")
         if url in feed_urls:
             errors.append(f"{label}.url is duplicated")
         feed_urls[url] = item

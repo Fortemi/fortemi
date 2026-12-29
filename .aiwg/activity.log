@@ -8,3 +8,4 @@
 ## [2026-12-29 04:06] update | roadmap: #1371–1373 chat catalog 503, provider routing and Ollama tags verified locally. 178 tests passed.
 ## [2026-12-29 04:15] update | roadmap: advanced #1378 — Ollama chat and discovery share the updated endpoint. All 69 targeted tests passed.
 ## [2026-12-29 04:52] update | roadmap: advanced #1365 — retired the Docker APT exception with four authenticated package locks. Local amd64 build, installed versions, TSV and Buildx policy passed. Native arm64 and hosted CI remain pending.
+## [2026-12-29 05:06] update | roadmap: #1383 reviewed 11 images and 2 locks, retired the PGDG archive feed and verified amd64 PostGIS startup.

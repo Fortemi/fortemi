@@ -21,41 +21,52 @@ LABEL org.opencontainers.image.title="fortemi-testdb"
 LABEL org.opencontainers.image.description="PostgreSQL 18 with pgvector + PostGIS for Fortémi testing"
 LABEL org.opencontainers.image.source="https://github.com/fortemi/fortemi"
 
-# PostGIS must match the PostgreSQL minor in the pinned base image (18.4).
-# PGDG's newest PostGIS builds target later 18.x minors and fail to load on
-# 18.4 (undefined symbol heap_datum_check), so pin the last compatible build.
-# Bump together with the base digest (#1344).
-ARG POSTGIS_VERSION=3.6.4+dfsg-2.pgdg12+1
-
 # Pin PDF tools to the bookworm-security version available for the base image.
 ARG POPPLER_VERSION=22.12.0-2+deb12u3
 
-# Install PostgreSQL extensions needed for full migration support
-# The pinned base supplies PGDG's signed-by keyring (fingerprint
-# B97B0AFCAA1A47F044F244A07FCC7D46ACCC4CF8). Only the exact PostGIS pins
-# may use the archive; other packages keep their existing sources (#1345).
-# The archive is HTTPS-only (HTTP redirects), and the pinned base image ships
-# without ca-certificates, so install them before adding the archive source.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
-    && printf '%s\n' 'deb [ signed-by=/usr/local/share/keyrings/postgres.gpg.asc ] https://apt-archive.postgresql.org/pub/repos/apt bookworm-pgdg-archive main' \
-        > /etc/apt/sources.list.d/pgdg-archive.list \
-    && printf 'Package: postgresql-18-postgis-3 postgresql-18-postgis-3-scripts\nPin: version %s\nPin-Priority: 990\n\nPackage: *\nPin: origin "apt-archive.postgresql.org"\nPin-Priority: -1\n' "${POSTGIS_VERSION}" \
-        > /etc/apt/preferences.d/pgdg-archive \
+# Use only Debian for dependencies, including CA roots for the artifact downloads.
+# APT 2.6.1 on the pinned base requires zero retries for CVE-2026-109518.
+RUN rm /etc/apt/sources.list.d/pgdg.list \
+    && echo 'Acquire::Retries "0";' > /etc/apt/apt.conf.d/99fortemi-no-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-    # PostGIS for spatial queries (prov:atLocation)
-    postgresql-18-postgis-3=${POSTGIS_VERSION} \
-    postgresql-18-postgis-3-scripts=${POSTGIS_VERSION} \
-    # PDF text extraction for PdfTextAdapter tests
-    poppler-utils=${POPPLER_VERSION} \
-    && rm /etc/apt/sources.list.d/pgdg-archive.list /etc/apt/preferences.d/pgdg-archive \
+        ca-certificates poppler-utils=${POPPLER_VERSION} \
     && rm -rf /var/lib/apt/lists/*
+
+# Keep this block identical in both images. CI stages testdb without the repo.
+# PGDG signed archive hashes for PostgreSQL 18.4. Upgrade together (#1344).
+RUN <<'POSTGIS'
+set -eu
+version=3.6.4+dfsg-2.pgdg12+1
+pool=https://apt-archive.postgresql.org/pub/repos/apt/pool/main/p/postgis
+arch=$(dpkg --print-architecture)
+case "$arch" in
+    amd64) digest=c12fe97f4abd7bf021a0818fb72227409bca7c01cb1344c19afc402b6b386390 ;;
+    arm64) digest=f1949fbb6821264c0dfb9d10a58c719841c56b238a0f2ce8f78fa392b6861d21 ;;
+    *) echo "Unsupported PostGIS architecture: $arch" >&2; exit 1 ;;
+esac
+scripts_digest=002022de82d0b6f05e3366b339ff8d66b5f9d8df03f5050d42f5fdc60f80395f
+binary=postgresql-18-postgis-3_${version}_${arch}.deb
+scripts=postgresql-18-postgis-3-scripts_${version}_all.deb
+work=$(mktemp -d)
+chown _apt "$work"
+cd "$work"
+/usr/lib/apt/apt-helper download-file "$pool/$binary" "$binary" "SHA256:$digest"
+/usr/lib/apt/apt-helper download-file "$pool/$scripts" "$scripts" "SHA256:$scripts_digest"
+apt-get update
+apt-get install -y --no-install-recommends "./$binary" "./$scripts"
+rm -f "$binary" "$scripts"
+cd /
+rmdir "$work"
+rm -rf /var/lib/apt/lists/*
+POSTGIS
 
 # Auto-create extensions on database initialization.
 # The 000- prefix ensures this runs before any other init scripts.
 # Extensions are created as superuser (postgres) by the entrypoint.
-# Set the mode explicitly: COPY keeps the checkout's file mode, and a
-# group-restricted checkout (0770) leaves the script unreadable to postgres.
-COPY --chmod=0755 build/init-extensions.sh /docker-entrypoint-initdb.d/000-init-extensions.sh
+# Checkout ACLs can restore mode 0770 even with COPY --chmod. Apply the
+# final mode inside the image so the postgres user can run initialization.
+COPY build/init-extensions.sh /docker-entrypoint-initdb.d/000-init-extensions.sh
+RUN chmod 0755 /docker-entrypoint-initdb.d/000-init-extensions.sh
 
 # Increase max_locks_per_transaction for archive schema tests.
 # Each archive create/drop acquires locks on ~41 tables + indexes.
